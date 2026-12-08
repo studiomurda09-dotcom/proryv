@@ -333,6 +333,11 @@ pub fn run(
     }
     let mut seen = std::collections::HashSet::new();
     order.retain(|id| seen.insert(id.clone()));
+    // Самолечение: текущая только что не прошла перепроверку — снова её не пробуем,
+    // иначе она «проходит» случайно и обход скачет туда-обратно.
+    order.retain(|id| Some(id.as_str()) != baseline);
+    // Стратегия, которая у провайдера работает через раз, два раза подряд проходит легко, три — редко.
+    let passes = if baseline.is_some() { 3 } else { 2 };
     let total = order.len() + 1;
     let mut results = Vec::new();
 
@@ -359,14 +364,21 @@ pub fn run(
         results.push(p);
         // Всё открылось быстро — проверяем ещё раз (одна удача бывает случайной) и заканчиваем.
         if ok == urls.len() && ms < 3000 && fast_enough(speed, ref_speed) {
-            let (ok2, _, speed2) = measure(&urls, probe.as_ref(), iface.as_deref());
-            if ok2 == urls.len() && fast_enough(speed2, ref_speed) {
-                break;
+            let mut stable = true;
+            for _ in 1..passes {
+                let (ok2, _, speed2) = measure(&urls, probe.as_ref(), iface.as_deref());
+                if ok2 != urls.len() || !fast_enough(speed2, ref_speed) {
+                    // Повтор не прошёл — засчитываем худший замер и ищем дальше.
+                    if let Some(last) = results.last_mut() {
+                        last.ok = ok2;
+                        last.speed = speed2;
+                    }
+                    stable = false;
+                    break;
+                }
             }
-            // Повтор не прошёл — засчитываем худший из двух замеров и ищем дальше.
-            if let Some(last) = results.last_mut() {
-                last.ok = ok2;
-                last.speed = speed2;
+            if stable {
+                break;
             }
         }
     }
@@ -482,6 +494,7 @@ mod tests {
         let mut t = Recorded::default();
         let out = run("universal", &dead_site(), &[], Some("alt11"), &mut t, |_| {}).unwrap();
         assert!(t.0.iter().all(Option::is_some), "пресет на время проверки остался без обхода: {:?}", t.0);
+        assert_eq!(t.0.iter().filter(|s| s.as_deref() == Some("alt11")).count(), 2, "сломанную текущую не перебираем: {:?}", t.0);
         assert_eq!(t.0.first().unwrap().as_deref(), Some("alt11"));
         assert_eq!(t.0.last().unwrap().as_deref(), Some("alt11"), "после проверки возвращаем текущую");
         assert_eq!(out.best, None, "ничего не лучше текущей — не переключаем");

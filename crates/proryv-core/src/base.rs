@@ -217,16 +217,56 @@ pub fn check_strategy(s: &Strategy) -> Result<(), String> {
 
 /// Определить провайдера. Запрос идёт через физический адаптер, мимо VPN,
 /// иначе вместо провайдера определится VPN-сервер. Без прямого адаптера не гадаем.
+/// Сервисов несколько: ip-api.com напрямую из России не отвечает (декабрь 2026), поэтому он последний.
 pub fn detect_isp() -> Option<Isp> {
     #[cfg(windows)]
     let iface = crate::platform::windivert::direct_source_ip();
     #[cfg(not(windows))]
     let iface: Option<String> = None;
-    let url = "http://ip-api.com/json/?fields=status,isp,as";
-    let body = match &iface {
-        Some(ip) => curl(&["--interface", ip, url])?,
-        None => curl(&[url])?,
+    let get = |url: &str| match &iface {
+        Some(ip) => curl(&["--interface", ip, "-m", "8", url]),
+        None => curl(&["-m", "8", url]),
     };
+    ISP_SOURCES.iter().find_map(|(url, parse)| get(url).and_then(|body| parse(&body)))
+}
+
+type IspParser = fn(&str) -> Option<Isp>;
+
+const ISP_SOURCES: [(&str, IspParser); 3] = [
+    ("https://api.ip.sb/geoip", isp_from_ipsb),
+    ("https://ipinfo.io/json", isp_from_ipinfo),
+    ("http://ip-api.com/json/?fields=status,isp,as", isp_from_ipapi),
+];
+
+/// {"asn":50672,"isp":"Formula Svyazi",...}
+fn isp_from_ipsb(body: &str) -> Option<Isp> {
+    #[derive(Deserialize)]
+    struct Resp {
+        asn: u32,
+        #[serde(default)]
+        isp: String,
+        #[serde(default)]
+        asn_organization: String,
+    }
+    let r: Resp = serde_json::from_str(body).ok()?;
+    let name = if r.isp.is_empty() { r.asn_organization } else { r.isp };
+    (r.asn > 0).then(|| Isp { asn: r.asn, name })
+}
+
+/// {"org":"AS50672 Formula Svyazi LLC",...}
+fn isp_from_ipinfo(body: &str) -> Option<Isp> {
+    #[derive(Deserialize)]
+    struct Resp {
+        org: String,
+    }
+    let org = serde_json::from_str::<Resp>(body).ok()?.org;
+    let asn = parse_as(&org)?;
+    let name = org.split_once(' ').map_or(String::new(), |(_, n)| n.to_string());
+    Some(Isp { asn, name })
+}
+
+/// {"status":"success","isp":"...","as":"AS50672 ..."}
+fn isp_from_ipapi(body: &str) -> Option<Isp> {
     #[derive(Deserialize)]
     struct Resp {
         status: String,
@@ -234,7 +274,7 @@ pub fn detect_isp() -> Option<Isp> {
         #[serde(rename = "as")]
         asn: String,
     }
-    let r: Resp = serde_json::from_str(&body).ok()?;
+    let r: Resp = serde_json::from_str(body).ok()?;
     if r.status != "success" {
         return None;
     }
@@ -254,6 +294,16 @@ mod tests {
     fn as_number() {
         assert_eq!(parse_as("AS12389 PJSC Rostelecom"), Some(12389));
         assert_eq!(parse_as(""), None);
+    }
+
+    #[test]
+    fn isp_from_every_source() {
+        let want = Some(Isp { asn: 50672, name: "Formula Svyazi".into() });
+        assert_eq!(isp_from_ipsb(r#"{"asn":50672,"isp":"Formula Svyazi","asn_organization":"Formula Svyazi LLC"}"#), want);
+        assert_eq!(isp_from_ipinfo(r#"{"ip":"1.2.3.4","org":"AS50672 Formula Svyazi"}"#), want);
+        assert_eq!(isp_from_ipapi(r#"{"status":"success","isp":"Formula Svyazi","as":"AS50672 Formula Svyazi LLC"}"#), want);
+        assert_eq!(isp_from_ipinfo(r#"{"org":"Some hosting"}"#), None);
+        assert_eq!(isp_from_ipsb("<html>blocked</html>"), None);
     }
 
     #[test]
