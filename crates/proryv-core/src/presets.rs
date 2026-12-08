@@ -102,8 +102,10 @@ pub fn builtin_presets() -> Vec<Preset> {
                 "yt-video-upload.l.google.com", "google.ru",
             ]),
             ip_id_zero: true,
-            // Порядок по тесту probe напрямую через сотовую сеть: alt11 6/6, fake_multidisorder 5/6, остальные ≤2/6.
-            strategies: st(&["alt11", "fake_multidisorder", "alt7", "seqovl_google", "fake_ts", "seqovl_4pda", "multisplit_host", "faked_split_ts", "host_fake_split", "faked_disorder_ts", "fake_noack_split"]),
+            // Порядок по тесту probe напрямую через сотовую сеть (декабрь 2026): 6/6 — alt11, fake_multidisorder,
+            // faked_split_ts, host_fake_split; 5/6 — faked_disorder_ts; остальные ≤2/6. Первые три после
+            // основной — запасные для повтора ClientHello, поэтому рабочие идут раньше.
+            strategies: st(&["alt11", "fake_multidisorder", "faked_split_ts", "host_fake_split", "faked_disorder_ts", "alt7", "seqovl_google", "fake_ts", "seqovl_4pda", "multisplit_host", "fake_noack_split"]),
         },
         Preset {
             id: "discord".into(),
@@ -121,7 +123,8 @@ pub fn builtin_presets() -> Vec<Preset> {
                 "discordmerch.com", "discordpartygames.com", "discordsays.com", "discordsez.com", "discordstatus.com",
                 "dis.gd", "discord-attachments-uploads-prd.storage.googleapis.com", "stable.dl2.discordapp.net",
             ]),
-            strategies: st(&["alt11", "fake_multidisorder", "seqovl_4pda", "alt7", "disorder_1", "faked_split_ts", "host_fake_split", "fake_noack_split"]),
+            // Тот же тест: 3/3 — все, кроме disorder_1 и fake_noack_split (0/3).
+            strategies: st(&["alt11", "fake_multidisorder", "faked_split_ts", "host_fake_split", "seqovl_4pda", "alt7", "disorder_1", "fake_noack_split"]),
         },
         Preset {
             id: "soundcloud".into(),

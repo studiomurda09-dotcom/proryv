@@ -44,14 +44,7 @@ pub fn test_urls(preset_id: &str) -> Vec<&'static str> {
 /// Адреса проверки с учётом настроек: для «Своих доменов» — сайты из списка пользователя.
 pub fn urls_for(preset_id: &str, settings: &Settings) -> Vec<String> {
     if preset_id == "universal" {
-        return settings
-            .custom_domains
-            .iter()
-            .map(|d| d.trim().trim_start_matches("*.").trim_start_matches('.'))
-            .filter(|d| !d.is_empty())
-            .take(8)
-            .map(|d| format!("https://{d}/"))
-            .collect();
+        return crate::engine::parse_list(&settings.custom_domains).0.into_iter().take(8).map(|d| format!("https://{d}/")).collect();
     }
     test_urls(preset_id).into_iter().map(String::from).collect()
 }
@@ -300,6 +293,11 @@ fn fast_enough(speed: Option<u64>, reference: Option<u64>) -> bool {
     }
 }
 
+/// Лучше ли результат, чем базовый: открылось больше сайтов или столько же, но видео заметно быстрее.
+fn better(ok: usize, speed: Option<u64>, base_ok: usize, base_speed: Option<u64>) -> bool {
+    ok > base_ok || (ok == base_ok && ok > 0 && speed.unwrap_or(0) > base_speed.unwrap_or(u64::MAX).saturating_mul(2))
+}
+
 /// Перебрать стратегии пресета и найти лучшую. `prefer` — те, что уже работали
 /// (в этой сети), их пробуем первыми. `trial` включает каждую стратегию на время проверки.
 /// `baseline` — с чем сравнивать: `None` — без обхода (ручной подбор), `Some(текущая)` —
@@ -380,9 +378,18 @@ pub fn run(
         .iter()
         .filter(|r| r.strategy != "baseline")
         // Лучше, чем без обхода: открылось больше сайтов или всё открылось и так, но видео заметно быстрее.
-        .filter(|r| r.ok > base_ok || (r.ok == base_ok && r.ok > 0 && r.speed.unwrap_or(0) > base_speed.unwrap_or(u64::MAX).saturating_mul(2)))
-        .max_by(|a, b| a.ok.cmp(&b.ok).then(bucket(a).cmp(&bucket(b))).then(b.ms.cmp(&a.ms)))
-        .map(|r| (r.strategy.clone(), r.strategy_name.clone()));
+        .filter(|r| better(r.ok, r.speed, base_ok, base_speed))
+        .max_by(|a, b| a.ok.cmp(&b.ok).then(bucket(a).cmp(&bucket(b))).then(b.ms.cmp(&a.ms)));
+    // Самолечение: если связь пропала, пока мерили текущую стратегию, любая следующая окажется «лучше»,
+    // и обход переключился бы на случайную. Поэтому перед сменой меряем текущую ещё раз.
+    let best = match (baseline, best) {
+        (Some(_), Some(b)) => {
+            let (ok, _, speed) = measure(&urls, probe.as_ref(), iface.as_deref());
+            better(b.ok, b.speed, ok, speed).then_some(b)
+        }
+        (_, b) => b,
+    };
+    let best = best.map(|r| (r.strategy.clone(), r.strategy_name.clone()));
     Ok(Outcome {
         preset: preset_id.into(),
         baseline_ok: base_ok,
@@ -478,6 +485,15 @@ mod tests {
         assert_eq!(t.0.first().unwrap().as_deref(), Some("alt11"));
         assert_eq!(t.0.last().unwrap().as_deref(), Some("alt11"), "после проверки возвращаем текущую");
         assert_eq!(out.best, None, "ничего не лучше текущей — не переключаем");
+    }
+
+    #[test]
+    fn switch_only_when_really_better() {
+        assert!(better(4, None, 2, None));
+        assert!(!better(4, None, 4, None), "текущая снова открыла всё — оставляем её");
+        assert!(!better(3, None, 4, None));
+        assert!(better(4, Some(900_000), 4, Some(100_000)), "то же, но видео в разы быстрее");
+        assert!(!better(0, Some(900_000), 0, Some(100_000)), "ничего не открылось — скорость не в счёт");
     }
 
     #[test]

@@ -159,8 +159,8 @@ const I18N_EN = {
   // Домены
   'По одному домену на строку. Поддомены включаются автоматически.': 'One domain per line. Subdomains are included automatically.',
   'Исключения': 'Exclusions',
-  'Эти сайты никогда не обрабатываются. Банки, Госуслуги, Яндекс, VK, маркетплейсы и игры с античитом (~150 доменов) уже исключены встроенным списком — сюда добавляйте свои.':
-    'These sites are never processed. Banks, government services, Yandex, VK, marketplaces and games with anti-cheat (~150 domains) are already excluded — add your own here.',
+  'Эти сайты никогда не обрабатываются. Банки, Госуслуги, Яндекс, VK, маркетплейсы и игры с античитом (~150 доменов) уже исключены встроенным списком — сюда добавляйте свои. Можно вставлять ссылки целиком, несколько сайтов через запятую, адреса IP и диапазоны (1.2.3.0/24). Сайт из «Своих доменов» встроенный список не исключает.':
+    'These sites are never processed. Banks, government services, Yandex, VK, marketplaces and games with anti-cheat (~150 domains) are already excluded — add your own here. You can paste full links, several sites separated by commas, IP addresses and ranges (1.2.3.0/24). A site from “Custom domains” is not excluded by the built-in list.',
 
   // Диагностика
   'Почему сайт не открывается: подмена DNS, блокировка по IP или DPI.': 'Why a site does not open: DNS spoofing, IP block or DPI.',

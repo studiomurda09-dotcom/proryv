@@ -305,9 +305,40 @@ fn confirm_broken(preset: &str, settings: &Settings) -> bool {
 fn on_network_change(app: &AppHandle) {
     // Даём сети подняться.
     std::thread::sleep(Duration::from_secs(4));
-    base::set_isp(base::detect_isp());
-    let _ = app.emit("base-updated", crate::isp_info());
+    // Интернет мог ещё не появиться: пробуем несколько раз, а не узнали — оставляем прежнего
+    // провайдера (раньше он стирался, и обход переходил на стратегии «для всех»).
+    for i in 0..3 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        if let Some(isp) = base::detect_isp() {
+            set_isp_and_apply(app, isp);
+            return;
+        }
+    }
     apply_known(app);
+}
+
+/// Записать провайдера и применить то, что из этого следует: его стратегии из базы
+/// и стратегии, которые уже работали в его сети.
+fn set_isp_and_apply(app: &AppHandle, isp: base::Isp) {
+    let before = base::presets();
+    base::set_isp(Some(isp));
+    let _ = app.emit("base-updated", crate::isp_info());
+    let state = app.state::<AppState>();
+    if base::presets() != before && is_running(&state) && !state.autotune_running.load(Ordering::SeqCst) {
+        let _ = app.emit("status", start_engine(&state));
+    }
+    apply_known(app);
+}
+
+/// Номера адаптеров VPN-туннелей. После обрыва связи VPN поднимает туннель заново,
+/// часто с новым номером, а исключён из перехвата был старый.
+fn tunnel_ids() -> Vec<u32> {
+    #[cfg(windows)]
+    return proryv_core::platform::windivert::tunnel_interfaces().into_iter().map(|(i, _)| i).collect();
+    #[cfg(not(windows))]
+    Vec::new()
 }
 
 /// Если в текущей сети для включённых пресетов уже что-то работало — включить это сразу.
@@ -367,11 +398,27 @@ pub fn spawn_healer(app: AppHandle) {
         let mut last_ip = direct_ip();
         let mut tick = 0u64;
         let mut restarts = Restarts::default();
+        let mut tunnels = tunnel_ids();
         loop {
             std::thread::sleep(Duration::from_secs(20));
             tick += 1;
             let state = app.state::<AppState>();
             revive(&app, &state, &mut restarts);
+            if tick.is_multiple_of(3) {
+                let now = tunnel_ids();
+                if now != tunnels {
+                    tunnels = now;
+                    if is_running(&state) && !state.autotune_running.load(Ordering::SeqCst) {
+                        let _ = app.emit("status", start_engine(&state));
+                    }
+                }
+            }
+            // Провайдер не определился (запустились без интернета) — пробуем снова раз в 5 минут.
+            if tick.is_multiple_of(15) && base::isp().is_none() {
+                if let Some(isp) = base::detect_isp() {
+                    set_isp_and_apply(&app, isp);
+                }
+            }
             let settings = state.settings.lk().clone();
             if !settings.auto_heal || state.autotune_running.load(Ordering::SeqCst) || !is_running(&state) {
                 prev.clear();

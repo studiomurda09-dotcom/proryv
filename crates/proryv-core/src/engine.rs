@@ -60,7 +60,13 @@ const QUIC_IP_TTL: Duration = Duration::from_secs(600);
 #[derive(Clone, Debug, Default)]
 pub struct RunConfig {
     pub rules: Vec<Rule>,
+    /// Исключения пользователя: эти сайты не трогаем никогда.
     pub excluded: Vec<String>,
+    /// Исключения пользователя по адресам (IP и диапазоны).
+    pub excluded_nets: Vec<Net>,
+    /// Встроенные исключения (банки, Госуслуги…): уступают «Своим доменам» — их человек вписал сам.
+    pub builtin_excluded: Vec<String>,
+    pub custom: Vec<String>,
     pub tcp_ports: Vec<u16>,
     pub random_fakes: bool,
     pub block_quic: bool,
@@ -82,12 +88,41 @@ fn norm_domain(d: &str) -> String {
     d.trim().trim_start_matches("*.").trim_start_matches('.').to_ascii_lowercase()
 }
 
+/// Строки списков, как их вписывают люди: «https://www.site.ru/path», «a.ru, b.ru», «сайт.рф»,
+/// «1.2.3.4» или «10.0.0.0/8» → (домены, адреса). Что не похоже ни на то, ни на другое, пропускаем.
+pub fn parse_list(lines: &[String]) -> (Vec<String>, Vec<Net>) {
+    let (mut domains, mut nets) = (Vec::new(), Vec::new());
+    for item in lines.iter().flat_map(|l| l.split([',', ';', ' ', '\t'])) {
+        let item = item.trim();
+        if item.is_empty() || item.starts_with('#') {
+            continue;
+        }
+        if let Some(n) = crate::platform::parse_cidr(item.trim_start_matches('[').trim_end_matches(']')) {
+            nets.push(n);
+            continue;
+        }
+        let rest = item.split_once("://").map_or(item, |(_, r)| r);
+        let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+        let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
+        let host = host.trim_start_matches("*.").trim_start_matches('.').trim_end_matches('.');
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        // Кириллические домены в пакетах записаны punycode: сайт.рф → xn--80aswg.xn--p1ai.
+        let Ok(host) = idna::domain_to_ascii(host) else { continue };
+        if host.contains('.') && !domains.contains(&host) {
+            domains.push(host);
+        }
+    }
+    (domains, nets)
+}
+
 pub fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || (host.len() > domain.len() && host.ends_with(domain) && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
 }
 
 impl RunConfig {
     pub fn from_settings(s: &Settings) -> RunConfig {
+        let custom = parse_list(&s.custom_domains).0;
+        let (excluded, excluded_nets) = parse_list(&s.excluded_domains);
         let strategies = crate::base::strategies();
         let mut rules = Vec::new();
         let mut ports = Vec::new();
@@ -104,14 +139,13 @@ impl RunConfig {
             let Some(strategy) = strategies.iter().find(|x| x.id == sid).cloned() else { continue };
             let mut domains: Vec<String> = p.domains.iter().map(|d| norm_domain(d)).collect();
             if p.id == "universal" {
-                domains = s.custom_domains.iter().map(|d| norm_domain(d)).filter(|d| !d.is_empty()).collect();
+                // Свои домены — только в своём пресете и с его стратегией (её и подбирает автоподбор).
+                // Раньше они добавлялись ко всем пресетам, и срабатывала стратегия YouTube.
+                domains = custom.clone();
                 // Пустой список — не «все сайты подряд» (это ломало VPN и прочее), а ничего.
                 if domains.is_empty() {
                     continue;
                 }
-            } else {
-                // Свои домены добавляем и к обычным пресетам — так их проще включить.
-                domains.extend(s.custom_domains.iter().map(|d| norm_domain(d)).filter(|d| !d.is_empty()));
             }
             ports.extend(p.tcp_ports.iter().copied());
             let fallbacks = p
@@ -123,12 +157,11 @@ impl RunConfig {
                 .collect();
             rules.push(Rule { preset_id: p.id, domains, strategy, ip_id_zero: p.ip_id_zero, fallbacks });
         }
-        // Универсальный пресет (все сайты) — в конец, чтобы конкретные правила имели приоритет.
-        rules.sort_by_key(|r| r.domains.is_empty());
+        // «Свои домены» — первыми: человек вписал сайт сам, значит, ему нужна именно эта стратегия.
+        rules.sort_by_key(|r| (r.domains.is_empty(), r.preset_id != "universal"));
         ports.sort_unstable();
         ports.dedup();
-        let mut excluded: Vec<String> = presets::BUILTIN_EXCLUDES.iter().map(|d| d.to_string()).collect();
-        excluded.extend(s.excluded_domains.iter().map(|d| norm_domain(d)).filter(|d| !d.is_empty()));
+        let builtin_excluded: Vec<String> = presets::BUILTIN_EXCLUDES.iter().map(|d| d.to_string()).collect();
         // Голос — часть пресета Discord: включён пресет — работает и голос.
         let voice_ports = if s.enabled_presets.iter().any(|p| p == "discord") {
             DISCORD_VOICE_PORTS.to_vec()
@@ -140,6 +173,9 @@ impl RunConfig {
         RunConfig {
             rules,
             excluded,
+            excluded_nets,
+            builtin_excluded,
+            custom,
             tcp_ports: ports,
             random_fakes: s.random_fakes,
             block_quic: s.block_quic,
@@ -180,7 +216,12 @@ impl RunConfig {
     }
 
     fn is_excluded(&self, host: &str) -> bool {
-        self.excluded.iter().any(|d| host_matches(host, d))
+        let m = |list: &[String]| list.iter().any(|d| host_matches(host, d));
+        m(&self.excluded) || (m(&self.builtin_excluded) && !m(&self.custom))
+    }
+
+    fn excluded_ip(&self, ip: Option<u128>) -> bool {
+        ip.is_some_and(|ip| self.excluded_nets.iter().any(|n| n.contains(ip)))
     }
 
     fn rule_index(&self, host: &str) -> Option<usize> {
@@ -446,11 +487,15 @@ impl Processor {
     /// и к кэшам YouTube у провайдера, и к SoundCloud, а VPN на UDP 443 не трогаем.
     fn quic_should_drop(&mut self, pkt: &[u8], now: Instant) -> bool {
         let dst = packet::dst_ip(pkt);
+        let host = packet::parse_udp(pkt).and_then(|u| crate::quic::initial_sni(&pkt[u.payload_off()..]));
+        // Исключённый сайт не трогаем, даже если он на адресе Google или общего CDN.
+        if host.as_deref().is_some_and(|h| self.cfg.is_excluded(&h.to_ascii_lowercase())) {
+            return false;
+        }
         if self.cfg.is_google(dst) || dst.is_some_and(|ip| self.quic_ips.get(&ip).is_some_and(|t| now - *t < QUIC_IP_TTL)) {
             return true;
         }
-        let Some(u) = packet::parse_udp(pkt) else { return false };
-        let Some(host) = crate::quic::initial_sni(&pkt[u.payload_off()..]) else { return false };
+        let Some(host) = host else { return false };
         let hit = self.trial_for(&host).is_some() || self.cfg.rule_index(&host).is_some();
         if hit {
             if let Some(ip) = dst {
@@ -464,6 +509,10 @@ impl Processor {
     pub fn handle(&mut self, pkt: &[u8], addr: &[u8]) -> Vec<Outgoing> {
         let mut out = Vec::new();
         let now = Instant::now();
+        if self.cfg.excluded_ip(packet::dst_ip(pkt)) {
+            out.push(pass(pkt, addr));
+            return out;
+        }
 
         if self.cfg.block_quic && packet::is_quic(pkt) && self.quic_should_drop(pkt, now) {
             self.stats.quic_blocked.fetch_add(1, Relaxed);
@@ -968,10 +1017,10 @@ mod tests {
 
     #[test]
     fn builtin_excludes_apply() {
-        let s = Settings { enabled_presets: vec!["universal".into()], custom_domains: vec!["sberbank.ru".into()], ..Default::default() };
-        let mut p = Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default()));
-        let out = p.handle(&make_v4(&tls::build_client_hello("online.sberbank.ru"), 1), &[0; 80]);
-        assert!(!out[0].modified);
+        // Свой домен снимает встроенное исключение только с себя, а не со всех банков.
+        let s = Settings { enabled_presets: vec!["universal".into()], custom_domains: vec!["any.site".into()], ..Default::default() };
+        let cfg = RunConfig::from_settings(&s);
+        assert!(cfg.is_excluded("online.sberbank.ru") && !cfg.is_excluded("any.site"));
     }
 
     #[test]
@@ -996,6 +1045,73 @@ mod tests {
         assert!(!out[0].modified);
         let out = p.handle(&make_v4(&tls::build_client_hello("any.site"), 1), &[0; 80]);
         assert!(out[0].modified);
+    }
+
+    fn touched(p: &mut Processor, host: &str) -> bool {
+        p.handle(&make_v4(&tls::build_client_hello(host), 1), &[0; 80]).iter().any(|o| o.modified)
+    }
+
+    #[test]
+    fn exclusions_understand_how_people_write_them() {
+        for ex in ["https://discord.com", "discord.com/", "https://discord.com/app?x=1", "www.discord.com", "discord.com.", "DISCORD.COM", "*.discord.com", "youtube.com, discord.com", "  discord.com:443 "] {
+            let s = Settings { enabled_presets: vec!["discord".into()], excluded_domains: vec![ex.into()], ..Default::default() };
+            let mut p = Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default()));
+            assert!(!touched(&mut p, "cdn.discord.com"), "исключение «{ex}» не сработало");
+            assert!(touched(&mut p, "discordapp.com"), "«{ex}» исключило лишнее");
+        }
+        let (d, n) = parse_list(&["сайт.рф".into(), "мусор".into(), "1.2.3.0/24".into(), "# заметка".into()]);
+        assert_eq!(d, vec!["xn--80aswg.xn--p1ai".to_string()]);
+        assert_eq!(n.len(), 1);
+    }
+
+    #[test]
+    fn excluded_ip_is_never_touched() {
+        use crate::packet::tests::make_udp4;
+        // make_v4 шлёт на 142.250.74.46.
+        let s = Settings { enabled_presets: vec!["youtube".into(), "discord".into()], excluded_domains: vec!["142.250.74.0/24".into(), "142.250.1.1".into()], ..Default::default() };
+        let mut p = Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default()));
+        assert!(!touched(&mut p, "www.youtube.com"));
+        let quic = make_udp4(&crate::quic::build_initial("www.youtube.com", &[1; 64]), [142, 250, 1, 1], 443);
+        assert_eq!(p.handle(&quic, &[0; 80]).len(), 1, "QUIC к исключённому адресу пропускаем");
+    }
+
+    #[test]
+    fn quic_to_excluded_site_passes_even_on_google_address() {
+        use crate::packet::tests::make_udp4;
+        let s = Settings { enabled_presets: vec!["youtube".into()], excluded_domains: vec!["google.com".into()], ..Default::default() };
+        let mut p = Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default()));
+        let excluded = make_udp4(&crate::quic::build_initial("mail.google.com", &[1; 64]), [142, 250, 1, 1], 443);
+        assert_eq!(p.handle(&excluded, &[0; 80]).len(), 1);
+        let yt = make_udp4(&crate::quic::build_initial("www.youtube.com", &[1; 64]), [142, 250, 1, 1], 443);
+        assert!(p.handle(&yt, &[0; 80]).is_empty(), "YouTube по QUIC по-прежнему режем");
+    }
+
+    #[test]
+    fn custom_domains_use_their_own_tuned_strategy() {
+        let s = Settings {
+            enabled_presets: vec!["youtube".into(), "universal".into()],
+            custom_domains: vec!["https://mysite.org/".into()],
+            strategy_override: vec![("universal".into(), "disorder_1".into())],
+            ..Default::default()
+        };
+        let cfg = RunConfig::from_settings(&s);
+        let i = cfg.rule_index("mysite.org").unwrap();
+        assert_eq!((cfg.rules[i].preset_id.as_str(), cfg.rules[i].strategy.id.as_str()), ("universal", "disorder_1"));
+        let yt = cfg.rules.iter().find(|r| r.preset_id == "youtube").unwrap();
+        assert!(!yt.domains.contains(&"mysite.org".to_string()), "свои домены не должны попадать в YouTube");
+        // Пресет «Свои домены» выключен — свои сайты не трогаем.
+        let off = Settings { enabled_presets: vec!["youtube".into()], ..s };
+        assert!(RunConfig::from_settings(&off).rule_index("mysite.org").is_none());
+    }
+
+    #[test]
+    fn own_domain_beats_builtin_exclusion_but_not_own_exclusion() {
+        let s = Settings { enabled_presets: vec!["universal".into()], custom_domains: vec!["twitch.tv".into()], ..Default::default() };
+        let mut p = Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default()));
+        assert!(touched(&mut p, "www.twitch.tv"), "сам вписал twitch.tv — обрабатываем");
+        assert!(!touched(&mut p, "online.sberbank.ru"));
+        let s = Settings { excluded_domains: vec!["twitch.tv".into()], ..s };
+        assert!(!touched(&mut Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default())), "www.twitch.tv"));
     }
 
     #[test]

@@ -3040,6 +3040,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "hkdf",
+ "idna",
  "libloading 0.8.9",
  "serde",
  "serde_json",

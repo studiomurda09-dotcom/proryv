@@ -698,7 +698,10 @@ fn spawn_base_loader(app: AppHandle, cache: PathBuf) {
                 base::set_base(fresh);
             }
         }
-        base::set_isp(base::detect_isp());
+        // Без интернета провайдера не узнать — сторож попробует ещё раз позже.
+        if let Some(isp) = base::detect_isp() {
+            base::set_isp(Some(isp));
+        }
         BASE_DONE.store(true, Ordering::SeqCst);
         let _ = app.emit("base-updated", isp_info());
         // Запустились в другой сети, чем в прошлый раз, — берём то, что работало в этой.

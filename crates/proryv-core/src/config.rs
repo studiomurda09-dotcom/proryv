@@ -35,7 +35,7 @@ pub struct NetStrategy {
 const KNOWN_GOOD_CAP: usize = 60;
 
 /// Версия формата настроек: старые файлы без поля получают 0 и обновляются при загрузке.
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -165,6 +165,11 @@ impl Settings {
                 }
             }
         }
+        // До 0.4.3 свои домены работали и без пресета «Свои домены» (через остальные пресеты).
+        // Теперь только через него — включаем его тем, у кого список не пуст, чтобы ничего не пропало.
+        if self.schema < 2 && !self.custom_domains.is_empty() && !self.enabled_presets.iter().any(|p| p == "universal") {
+            self.enabled_presets.push("universal".into());
+        }
         self.schema = SCHEMA;
     }
 
@@ -221,6 +226,18 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_custom_domains_keep_working_after_update() {
+        let d = tmp_dir("mig2");
+        let p = d.join("settings.json");
+        std::fs::write(&p, r#"{"schema":1,"enabled_presets":["youtube"],"custom_domains":["mysite.org"]}"#).unwrap();
+        let s = Settings::load(&p);
+        assert!(s.enabled_presets.iter().any(|x| x == "universal"));
+        std::fs::write(&p, r#"{"schema":1,"enabled_presets":["youtube"],"custom_domains":[]}"#).unwrap();
+        assert!(!Settings::load(&p).enabled_presets.iter().any(|x| x == "universal"), "без своих доменов пресет не включаем");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tmp_dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("proryv-test-{name}-{}", std::process::id()));
