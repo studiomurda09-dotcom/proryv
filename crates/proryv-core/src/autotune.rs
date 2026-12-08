@@ -302,10 +302,13 @@ fn fast_enough(speed: Option<u64>, reference: Option<u64>) -> bool {
 
 /// Перебрать стратегии пресета и найти лучшую. `prefer` — те, что уже работали
 /// (в этой сети), их пробуем первыми. `trial` включает каждую стратегию на время проверки.
+/// `baseline` — с чем сравнивать: `None` — без обхода (ручной подбор), `Some(текущая)` —
+/// самолечение: обход у пресета не выключается, а сменить можно только на что-то лучше текущей.
 pub fn run(
     preset_id: &str,
     base: &Settings,
     prefer: &[String],
+    baseline: Option<&str>,
     trial: &mut dyn Trial,
     mut on_progress: impl FnMut(&Progress),
 ) -> Result<Outcome, String> {
@@ -335,11 +338,13 @@ pub fn run(
     let total = order.len() + 1;
     let mut results = Vec::new();
 
-    trial.apply(preset_id, None)?;
+    let baseline = baseline.filter(|id| names.contains_key(*id));
+    trial.apply(preset_id, baseline)?;
     let ref_speed = probe.as_ref().and_then(|_| speed_check(&REF_SPEED, iface.as_deref()));
     let (base_ok, base_ms, base_speed) = measure(&urls, probe.as_ref(), iface.as_deref());
+    let base_name = if baseline.is_some() { "Текущая стратегия" } else { "Без обхода" };
     let p = Progress {
-        preset: preset_id.into(), strategy: "baseline".into(), strategy_name: "Без обхода".into(),
+        preset: preset_id.into(), strategy: "baseline".into(), strategy_name: base_name.into(),
         index: 0, total, ok: base_ok, of: urls.len(), ms: base_ms, done: false, speed: base_speed,
     };
     on_progress(&p);
@@ -367,7 +372,7 @@ pub fn run(
             }
         }
     }
-    trial.apply(preset_id, None)?;
+    trial.apply(preset_id, baseline)?;
 
     // Скорость сравниваем грубо (шаг 200 КБ/с), чтобы шум замера не решал за открывшиеся сайты.
     let bucket = |r: &Progress| r.speed.map_or(0, |v| v / 200_000);
@@ -444,4 +449,41 @@ pub fn diagnose(host: &str) -> Diagnosis {
         "Соединение есть, но рукопожатие TLS обрывается — это блокировка DPI. Добавьте сайт в «Свои домены» и подберите стратегию.".into(),
         Some(https),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorded(Vec<Option<String>>);
+
+    impl Trial for Recorded {
+        fn apply(&mut self, _: &str, sid: Option<&str>) -> Result<(), String> {
+            self.0.push(sid.map(String::from));
+            Ok(())
+        }
+    }
+
+    /// Сайт, который сразу отказывает в соединении: проверка ничего не ждёт.
+    fn dead_site() -> Settings {
+        Settings { custom_domains: vec!["127.0.0.1:9".into()], ..Default::default() }
+    }
+
+    #[test]
+    fn healing_never_turns_the_bypass_off() {
+        let mut t = Recorded::default();
+        let out = run("universal", &dead_site(), &[], Some("alt11"), &mut t, |_| {}).unwrap();
+        assert!(t.0.iter().all(Option::is_some), "пресет на время проверки остался без обхода: {:?}", t.0);
+        assert_eq!(t.0.first().unwrap().as_deref(), Some("alt11"));
+        assert_eq!(t.0.last().unwrap().as_deref(), Some("alt11"), "после проверки возвращаем текущую");
+        assert_eq!(out.best, None, "ничего не лучше текущей — не переключаем");
+    }
+
+    #[test]
+    fn manual_tune_still_compares_with_no_bypass() {
+        let mut t = Recorded::default();
+        run("universal", &dead_site(), &[], None, &mut t, |_| {}).unwrap();
+        assert_eq!(t.0.first(), Some(&None));
+    }
 }

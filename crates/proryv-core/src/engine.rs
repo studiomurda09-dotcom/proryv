@@ -751,9 +751,18 @@ impl Engine {
             std::thread::Builder::new()
                 .name("proryv-engine".into())
                 .spawn(move || {
-                    if let Err(e) = run_loop(io2.as_ref(), &mut proc) {
-                        *err.lock().unwrap() = Some(e.to_string());
-                    }
+                    // Паника не должна тихо выключать обход: её видно как ошибку, и её перезапустит сторож.
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_loop(io2.as_ref(), &mut proc)));
+                    let msg = match res {
+                        Ok(Ok(())) => return,
+                        Ok(Err(e)) => e.to_string(),
+                        Err(p) => {
+                            let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+                            format!("Внутренняя ошибка движка: {}", why.unwrap_or_default())
+                        }
+                    };
+                    // Мьютекс мог отравиться паникой — ошибку записываем всё равно.
+                    *err.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
                 })
                 .expect("spawn engine"),
         );
@@ -1129,6 +1138,35 @@ mod tests {
         fn addr_len(&self) -> usize {
             80
         }
+    }
+
+    struct PanickingIo;
+
+    impl PacketIo for PanickingIo {
+        fn recv(&self, _: &mut [u8], _: &mut [u8]) -> Result<usize, crate::platform::PlatformError> {
+            panic!("сломанный пакет");
+        }
+        fn send(&self, _: &[u8], _: &[u8]) -> Result<(), crate::platform::PlatformError> {
+            Ok(())
+        }
+        fn shutdown(&self) {}
+        fn addr_len(&self) -> usize {
+            80
+        }
+    }
+
+    #[test]
+    fn panic_in_engine_shows_as_error_not_silent_stop() {
+        let s = Settings { enabled_presets: vec!["youtube".into()], ..Default::default() };
+        let mut e = Engine::default();
+        e.start(RunConfig::from_settings(&s), Arc::new(PanickingIo));
+        let t0 = Instant::now();
+        while e.status().state == EngineState::Running && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = e.status();
+        assert_eq!(st.state, EngineState::Error);
+        assert!(st.message.unwrap().contains("сломанный пакет"));
     }
 
     #[test]

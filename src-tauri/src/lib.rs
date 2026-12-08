@@ -34,6 +34,8 @@ struct AppState {
     settings: Mutex<Settings>,
     settings_path: PathBuf,
     autotune_running: AtomicBool,
+    /// Обход включён человеком (а не выключен им): если движок упал, сторож включит его снова.
+    want_on: AtomicBool,
     tg: Mutex<Option<proryv_tg::TgProxy>>,
     tg_error: Mutex<Option<String>>,
     /// Журнал движка для вкладки «Разработчик» (пишется, только когда режим включён).
@@ -257,6 +259,7 @@ fn start_engine_notify(app: &AppHandle) -> Status {
 // ---------------------------------------------------------------- движок
 
 fn start_engine(state: &AppState) -> Status {
+    state.want_on.store(true, Ordering::SeqCst);
     let mut engine = state.engine.lk();
     let settings = state.settings.lk();
     engine.trace = settings.dev_mode.then(|| state.trace.clone());
@@ -270,6 +273,7 @@ fn start_engine(state: &AppState) -> Status {
 }
 
 fn stop_engine(state: &AppState) -> Status {
+    state.want_on.store(false, Ordering::SeqCst);
     let mut engine = state.engine.lk();
     engine.stop();
     engine.status()
@@ -889,6 +893,7 @@ pub fn run() {
                 settings: Mutex::new(settings),
                 settings_path,
                 autotune_running: AtomicBool::new(false),
+                want_on: AtomicBool::new(false),
                 tg: Mutex::new(None),
                 tg_error: Mutex::new(None),
                 trace: Trace::default(),

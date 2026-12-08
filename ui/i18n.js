@@ -146,6 +146,7 @@ const I18N_EN = {
   'Провайдер не определён — делиться нечем': 'Provider unknown — nothing to share',
   'История самолечения': 'Self-healing history', 'Пока ничего не ломалось.': 'Nothing has broken yet.',
   'Что ломалось и на какую стратегию переключилось. Во время подбора остальные пресеты продолжают работать.': 'What broke and which strategy it switched to. Other presets keep working during the search.',
+  'обход остановился': 'bypass stopped', 'включили снова': 'turned back on', 'не удалось включить': 'could not turn on', 'Обход': 'Bypass', 'Текущая стратегия': 'Current strategy',
   'соединения не проходили': 'connections failed', 'не открывался': 'did not open', 'видео тормозило': 'video was slow',
   'сменилась сеть': 'network changed', 'автоподбор': 'auto-tune', 'переключили': 'switched', 'лучше не нашлось': 'nothing better found',
   'перепроверили — работает': 'rechecked — works', 'взяли рабочую для этой сети': 'used the one that works on this network',

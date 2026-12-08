@@ -20,6 +20,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{is_en, is_running, notify, preset_title, start_engine, AppState, Lock};
+use proryv_core::engine::EngineState;
 
 /// Запись в истории самолечения (видна в «Диагностике» и в отчёте).
 #[derive(Serialize, Clone)]
@@ -125,16 +126,18 @@ pub fn run_tune(app: &AppHandle, preset: &str, source: &'static str) -> Result<O
         }
     };
     let live = is_running(&state) && settings.enabled_presets.iter().any(|p| p == preset);
+    // Самолечение сравнивает с текущей стратегией: пресет не остаётся без обхода во время проверки.
+    let current = (source == "heal").then(|| current_strategy(&settings, preset)).flatten();
     let res = if live {
         let mut t = LiveTrial { state: &state, settings: &settings };
-        let res = autotune::run(preset, &settings, &prefer, &mut t, progress);
+        let res = autotune::run(preset, &settings, &prefer, current.as_deref(), &mut t, progress);
         state.engine.lk().set_trial(None);
         res
     } else {
         let was_running = is_running(&state);
         state.engine.lk().pause();
         let mut own = OwnEngine::new(&settings);
-        let res = autotune::run(preset, &settings, &prefer, &mut own, progress);
+        let res = autotune::run(preset, &settings, &prefer, current.as_deref(), &mut own, progress);
         drop(own);
         if was_running {
             start_engine(&state);
@@ -363,10 +366,12 @@ pub fn spawn_healer(app: AppHandle) {
         let mut last_speed = Instant::now() - SPEED_EVERY + Duration::from_secs(60);
         let mut last_ip = direct_ip();
         let mut tick = 0u64;
+        let mut restarts = Restarts::default();
         loop {
             std::thread::sleep(Duration::from_secs(20));
             tick += 1;
             let state = app.state::<AppState>();
+            revive(&app, &state, &mut restarts);
             let settings = state.settings.lk().clone();
             if !settings.auto_heal || state.autotune_running.load(Ordering::SeqCst) || !is_running(&state) {
                 prev.clear();
@@ -459,6 +464,50 @@ pub fn spawn_healer(app: AppHandle) {
             prev.clear();
         }
     });
+}
+
+/// Сколько подряд не удалось включить обход и когда пробовали в последний раз.
+#[derive(Default)]
+struct Restarts {
+    failed: u32,
+    last: Option<Instant>,
+}
+
+impl Restarts {
+    /// Раз в минуту, а после трёх неудач подряд — раз в 10 минут (драйвер заблокирован и т.п.).
+    fn due(&self) -> bool {
+        let wait = if self.failed >= 3 { Duration::from_secs(600) } else { Duration::from_secs(60) };
+        self.last.is_none_or(|t| t.elapsed() >= wait)
+    }
+}
+
+/// Обход должен работать, а движок остановился (ошибка драйвера, сон ПК, сбой) — включаем снова.
+/// Раньше он так и оставался выключенным, пока человек сам не нажмёт кнопку.
+fn revive(app: &AppHandle, state: &AppState, r: &mut Restarts) {
+    if !state.want_on.load(Ordering::SeqCst) || state.autotune_running.load(Ordering::SeqCst) || is_running(state) {
+        r.failed = 0;
+        return;
+    }
+    if !r.due() {
+        return;
+    }
+    r.last = Some(Instant::now());
+    let why = state.engine.lk().status().message;
+    let st = start_engine(state);
+    let ok = st.state == EngineState::Running;
+    r.failed = if ok { 0 } else { r.failed + 1 };
+    let _ = app.emit("status", &st);
+    log_event(state, HealEvent {
+        at: now_secs(), preset: "engine".into(), reason: "stopped",
+        result: if ok { "restarted" } else { "restart_failed" }, from: why, to: None,
+    });
+    let _ = app.emit("heal-log", ());
+    if ok && r.failed == 0 {
+        notify(app, ("Обход перезапущен", "Bypass restarted"), ("Обход неожиданно остановился — включили его снова.".into(), "The bypass stopped unexpectedly — turned it back on.".into()));
+    } else if r.failed == 3 {
+        let msg = st.message.unwrap_or_default();
+        notify(app, ("Обход не включается", "Bypass won't start"), (msg.clone(), msg));
+    }
 }
 
 fn reason_ru(r: &str) -> &'static str {

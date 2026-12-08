@@ -438,7 +438,7 @@ async function refreshOverrides() {
   state.saved.strategy_override = boot.settings.strategy_override;
   renderPresets(); markDirty();
 }
-function presetName(id) { return (state.presets.find((p) => p.id === id) || {}).name || id; }
+function presetName(id) { return id === 'engine' ? 'Обход' : (state.presets.find((p) => p.id === id) || {}).name || id; }
 async function onTuneDone(ev) {
   if (ev.source === 'heal') {
     const o = ev.result.Ok;
@@ -671,8 +671,8 @@ async function runSpeedTest() {
   }
   b.disabled = false;
 }
-const HEAL_REASON = { retrans: 'соединения не проходили', watch: 'не открывался', slow: 'видео тормозило', network: 'сменилась сеть', manual: 'автоподбор' };
-const HEAL_RESULT = { fixed: 'переключили', not_found: 'лучше не нашлось', false_alarm: 'перепроверили — работает', known: 'взяли рабочую для этой сети' };
+const HEAL_REASON = { stopped: 'обход остановился', retrans: 'соединения не проходили', watch: 'не открывался', slow: 'видео тормозило', network: 'сменилась сеть', manual: 'автоподбор' };
+const HEAL_RESULT = { restarted: 'включили снова', restart_failed: 'не удалось включить', fixed: 'переключили', not_found: 'лучше не нашлось', false_alarm: 'перепроверили — работает', known: 'взяли рабочую для этой сети' };
 function stratName(id) { return (state.strategies.find((s) => s.id === id) || {}).name || id; }
 async function renderHealLog() {
   let list = [];
@@ -683,7 +683,7 @@ async function renderHealLog() {
   box.innerHTML = list.map((e) => {
     const ago = Math.max(0, Math.round((now - e.at) / 60));
     const tm = ago < 60 ? `${ago} мин` : `${Math.floor(ago / 60)} ч`;
-    const ok = e.result === 'fixed' || e.result === 'known' || e.result === 'false_alarm';
+    const ok = e.result === 'restarted' || e.result === 'fixed' || e.result === 'known' || e.result === 'false_alarm';
     return `<div class="card heal-row"><span class="tm">${tm}</span>
       <div><b>${esc(presetName(e.preset))}</b> · <span>${HEAL_REASON[e.reason] || esc(e.reason)}</span>${e.to ? `<small>${esc(stratName(e.from || ''))} → ${esc(stratName(e.to))}</small>` : ''}</div>
       <span class="res" style="color:var(${ok ? '--ok' : '--warn'})">${HEAL_RESULT[e.result] || esc(e.result)}</span></div>`;
