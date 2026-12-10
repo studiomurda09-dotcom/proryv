@@ -166,6 +166,27 @@ pub fn is_tunnel(desc: &str) -> bool {
         .any(|k| d.contains(k))
 }
 
+/// Останавливает службу драйвера WinDivert и ждёт до 5 секунд, пока она не остановится.
+fn stop_driver_service() {
+    use std::os::windows::process::CommandExt;
+    let sc = |args: &[&str]| {
+        std::process::Command::new("sc.exe")
+            .args(args)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    sc(&["stop", "WinDivert"]);
+    for _ in 0..25 {
+        let q = sc(&["query", "WinDivert"]);
+        if !q.contains("RUNNING") && !q.contains("STOP_PENDING") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 impl WinDivert {
     pub fn open(filter: &Filter) -> Result<Self, PlatformError> {
         let dll = find_dll().ok_or_else(|| PlatformError::DriverMissing("WinDivert.dll / WinDivert64.sys".into()))?;
@@ -188,7 +209,14 @@ impl WinDivert {
             let set_param: SetParamFn = sym(&lib, b"WinDivertSetParam\0")?;
 
             let f = CString::new(filter_string(filter)).expect("filter");
-            let handle = open(f.as_ptr(), LAYER_NETWORK, 0, 0);
+            let mut handle = open(f.as_ptr(), LAYER_NETWORK, 0, 0);
+            // ERROR_NO_SUCH_DEVICE (433): служба WinDivert числится запущенной, но драйвер завис —
+            // так бывает после обновления Proryv поверх работающей копии. Останавливаем службу,
+            // WinDivertOpen загрузит драйвер заново.
+            if (handle == INVALID_HANDLE || handle.is_null()) && io::Error::last_os_error().raw_os_error() == Some(433) {
+                stop_driver_service();
+                handle = open(f.as_ptr(), LAYER_NETWORK, 0, 0);
+            }
             if handle == INVALID_HANDLE || handle.is_null() {
                 let err = io::Error::last_os_error();
                 return Err(match err.raw_os_error() {
