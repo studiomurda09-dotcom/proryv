@@ -276,6 +276,26 @@ pub struct Held {
     addr: Vec<u8>,
     info: TcpInfo,
     at: Instant,
+    /// Данные всех кусков подряд: при маленьком MSS (PPPoE, VPN) и больших ClientHello
+    /// с постквантовыми ключами SNI бывает только в третьем пакете.
+    data: Vec<u8>,
+    /// Следующие куски как пришли — их отпускаем как есть, если обход не применился.
+    rest: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Сколько кусков ClientHello держим самое большее.
+const MAX_HELD_PARTS: usize = 5;
+
+impl Held {
+    fn pass_all(&self, out: &mut Vec<Outgoing>) {
+        out.push(pass(&self.packet, &self.addr));
+        out.extend(self.rest.iter().map(|(p, a)| pass(p, a)));
+    }
+}
+
+/// Длина TLS-записи вместе с заголовком.
+fn tls_record_len(p: &[u8]) -> usize {
+    5 + ((p[3] as usize) << 8 | p[4] as usize)
 }
 
 /// Общая с потоком-сторожем таблица удержанных кусков: (v6, sport, dport).
@@ -286,12 +306,17 @@ pub type HeldMap = Arc<Mutex<HashMap<(bool, u16, u16), Held>>>;
 pub fn release_expired(held: &HeldMap, io: &dyn PacketIo) {
     let now = Instant::now();
     let expired: Vec<Held> = {
-        let mut map = held.lock().unwrap();
+        // Мьютекс мог отравиться паникой движка: сторож всё равно должен отпускать пакеты,
+        // иначе соединения повиснут.
+        let mut map = held.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<_> = map.iter().filter(|(_, h)| now - h.at > HOLD_TIMEOUT).map(|(k, _)| *k).collect();
         keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
     for h in expired {
         let _ = io.send(&h.packet, &h.addr);
+        for (p, a) in &h.rest {
+            let _ = io.send(p, a);
+        }
     }
 }
 
@@ -537,23 +562,29 @@ impl Processor {
         let key = (info.v6, info.src_port, info.dst_port);
         let payload = &pkt[info.payload_off()..];
 
-        let held = self.held.lock().unwrap().remove(&key);
-        if let Some(h) = held {
-            let first_len = h.packet.len() - h.info.payload_off();
-            if info.seq == h.info.seq.wrapping_add(first_len as u32) {
-                let mut combined = h.packet[h.info.payload_off()..].to_vec();
-                combined.extend_from_slice(payload);
-                self.log(|| format!("combined {}+{} = {} B, sni={:?}", first_len, payload.len(), combined.len(), tls::parse_sni(&combined).map(|s| s.host)));
-                if let Some(res) = self.try_desync(&h.packet, &h.info, &combined, &h.addr) {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if let Some(mut h) = held {
+            let have = h.data.len();
+            if info.seq == h.info.seq.wrapping_add(have as u32) {
+                h.data.extend_from_slice(payload);
+                h.rest.push((pkt.to_vec(), addr.to_vec()));
+                let sni = tls::parse_sni(&h.data).map(|s| s.host);
+                self.log(|| format!("combined {}+{} = {} B ({} parts), sni={:?}", have, payload.len(), h.data.len(), h.rest.len() + 1, sni));
+                if let Some(res) = self.try_desync(&h.packet, &h.info, &h.data, &h.addr) {
                     out.extend(res);
-                } else {
-                    out.push(pass(&h.packet, &h.addr));
-                    out.push(pass(pkt, addr));
+                    return out;
                 }
+                // SNI ещё не дошёл, а запись не кончилась — ждём следующий кусок.
+                if sni.is_none() && tls_record_len(&h.data) > h.data.len() && h.rest.len() + 1 < MAX_HELD_PARTS {
+                    h.at = now;
+                    self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(key, h);
+                    return out;
+                }
+                h.pass_all(&mut out);
                 return out;
             }
-            self.log(|| format!("held mismatch: seq {} != {}+{}", info.seq, h.info.seq, first_len));
-            out.push(pass(&h.packet, &h.addr));
+            self.log(|| format!("held mismatch: seq {} != {}+{}", info.seq, h.info.seq, have));
+            h.pass_all(&mut out);
         }
 
         let is_tls = tls::is_client_hello(payload);
@@ -565,10 +596,11 @@ impl Processor {
             }
             // SNI не попал в первый пакет (длинный ClientHello Chrome) — ждём продолжение.
             if is_tls && tls::parse_sni(payload).is_none() {
-                let record_len = 5 + ((payload[3] as usize) << 8 | payload[4] as usize);
+                let record_len = tls_record_len(payload);
                 if record_len > payload.len() {
                     self.log(|| format!("hold: hello {} of {} B, no SNI yet (port {})", payload.len(), record_len, info.src_port));
-                    self.held.lock().unwrap().insert(key, Held { packet: pkt.to_vec(), addr: addr.to_vec(), info, at: now });
+                    let h = Held { packet: pkt.to_vec(), addr: addr.to_vec(), info, at: now, data: payload.to_vec(), rest: Vec::new() };
+                    self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(key, h);
                     return out;
                 }
             }
@@ -1238,6 +1270,34 @@ mod tests {
         let out2 = p.handle(&make_v4(b, 1060), &[0; 80]);
         assert!(out2.iter().all(|o| o.modified));
         assert_eq!(reassemble(&out2), hello);
+    }
+
+    #[test]
+    fn client_hello_in_three_pieces_is_held_then_desynced() {
+        // Маленький MSS: SNI только в третьем куске.
+        let hello = tls::build_client_hello("www.youtube.com");
+        let (a, rest) = hello.split_at(30);
+        let (b, c) = rest.split_at(20);
+        let mut p = processor();
+        assert!(p.handle(&make_v4(a, 1000), &[0; 80]).is_empty());
+        assert!(p.handle(&make_v4(b, 1030), &[0; 80]).is_empty(), "второй кусок тоже ждёт: SNI ещё нет");
+        let out = p.handle(&make_v4(c, 1050), &[0; 80]);
+        assert!(out.iter().all(|o| o.modified));
+        assert_eq!(reassemble(&out), hello);
+    }
+
+    #[test]
+    fn held_pieces_of_unknown_site_go_out_unchanged_in_order() {
+        let hello = tls::build_client_hello("example.com");
+        let (a, rest) = hello.split_at(30);
+        let (b, c) = rest.split_at(20);
+        let (pa, pb, pc) = (make_v4(a, 1000), make_v4(b, 1030), make_v4(c, 1050));
+        let mut p = processor();
+        assert!(p.handle(&pa, &[0; 80]).is_empty());
+        assert!(p.handle(&pb, &[0; 80]).is_empty());
+        let out = p.handle(&pc, &[0; 80]);
+        assert!(out.iter().all(|o| !o.modified));
+        assert_eq!(out.into_iter().map(|o| o.data).collect::<Vec<_>>(), vec![pa, pb, pc]);
     }
 
     #[derive(Default)]

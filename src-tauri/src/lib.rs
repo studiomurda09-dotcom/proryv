@@ -158,6 +158,11 @@ fn tg_open(state: State<AppState>) -> Result<(), String> {
                 break;
             }
         }
+        // Запуск ниже идёт от нас, то есть от администратора. Если Telegram ещё не поднялся,
+        // он так и останется запущенным от администратора — лучше попросить открыть ссылку вручную.
+        if !telegram_running() {
+            return Err("Telegram запускается слишком долго. Дождитесь его окна и нажмите кнопку ещё раз.".into());
+        }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
     hidden_cmd(&exe.to_string_lossy()).arg("--").arg(link).spawn().map_err(|e| e.to_string())?;
@@ -475,15 +480,66 @@ fn hidden_cmd(program: &str) -> std::process::Command {
     cmd
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Задача автозапуска. У `schtasks /SC ONLOGON` нельзя поменять настройки по умолчанию,
+/// а они ломают обход: задачу снимают через 3 дня работы, от батареи она не стартует
+/// и идёт с пониженным приоритетом (7). Поэтому описываем задачу целиком.
+fn autostart_task_xml(exe: &str) -> String {
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+        (_, Ok(u)) => u,
+        _ => String::new(),
+    };
+    let user = xml_escape(&user);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>"{}"</Command><Arguments>--autostart</Arguments></Exec></Actions>
+</Task>"#,
+        xml_escape(exe)
+    )
+}
+
+/// `schtasks /XML` читает только файл. Пока он открыт у нас без права записи для других,
+/// подменить его между записью и чтением планировщиком нельзя.
+fn create_task_from_xml(xml: &str) -> std::io::Result<std::process::Output> {
+    use std::{io::Write, os::windows::fs::OpenOptionsExt};
+    let path = std::env::temp_dir().join(format!("proryv-task-{}.xml", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0x1 /* FILE_SHARE_READ */).open(&path)?;
+    let mut bytes = vec![0xFF, 0xFE]; // UTF-16 LE BOM
+    bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+    f.write_all(&bytes)?;
+    f.flush()?;
+    let out = hidden_cmd("schtasks").args(["/Create", "/F", "/TN", "Proryv", "/XML"]).arg(&path).output();
+    drop(f);
+    let _ = std::fs::remove_file(&path);
+    out
+}
+
 /// Автозапуск через Планировщик задач: только так программа с правами
 /// администратора стартует при входе без окна UAC.
 fn set_autostart(enabled: bool) -> Result<(), String> {
     let out = if enabled {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        hidden_cmd("schtasks")
-            .args(["/Create", "/F", "/TN", "Proryv", "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR"])
-            .arg(format!("\"{}\" --autostart", exe.display()))
-            .output()
+        create_task_from_xml(&autostart_task_xml(&exe.display().to_string()))
     } else {
         hidden_cmd("schtasks").args(["/Delete", "/F", "/TN", "Proryv"]).output()
     }
@@ -890,6 +946,10 @@ pub fn run() {
                 }
             }
             let enable_now = settings.enable_on_launch;
+            if settings.autostart {
+                // Задачи прошлых версий создавались с лимитом в 3 дня и без запуска от батареи — пересоздаём.
+                std::thread::spawn(|| drop(set_autostart(true)));
+            }
             base::set_custom(&settings.custom_strategies);
             app.manage(AppState {
                 engine: Mutex::new(Engine::default()),
