@@ -470,9 +470,34 @@ pub fn diagnose(host: &str) -> Diagnosis {
     )
 }
 
+/// Итог проверки пресета для человека: "ok" | "slow" | "partial" | "fail" | "none" (нечего проверять).
+pub fn health_verdict(opened: usize, total: usize, slow: bool) -> &'static str {
+    if total == 0 {
+        "none"
+    } else if opened == 0 {
+        "fail"
+    } else if opened < total {
+        "partial"
+    } else if slow {
+        "slow"
+    } else {
+        "ok"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_verdicts() {
+        assert_eq!(health_verdict(0, 0, false), "none");
+        assert_eq!(health_verdict(0, 4, false), "fail");
+        assert_eq!(health_verdict(0, 4, true), "fail");
+        assert_eq!(health_verdict(3, 4, false), "partial");
+        assert_eq!(health_verdict(4, 4, true), "slow");
+        assert_eq!(health_verdict(4, 4, false), "ok");
+    }
 
     #[derive(Default)]
     struct Recorded(Vec<Option<String>>);

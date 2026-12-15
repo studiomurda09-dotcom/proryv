@@ -633,6 +633,119 @@ fn isp_info() -> IspInfo {
     }
 }
 
+// ---------------------------------------------------------------- «Проверить всё»
+
+#[derive(Serialize, Clone)]
+struct HealthItem {
+    preset: String,
+    title: String,
+    strategy: String,
+    /// Стратегию выбрали вручную (иначе — автоматическая).
+    manual: bool,
+    opened: usize,
+    total: usize,
+    /// Что не открылось: хост и код ошибки curl.
+    failed: Vec<(String, i32)>,
+    /// Только YouTube: видео грузится заметно медленнее канала.
+    slow: bool,
+    /// "ok" | "slow" | "partial" | "fail" | "none"
+    verdict: &'static str,
+}
+
+#[derive(Serialize)]
+struct Health {
+    running: bool,
+    elevated: bool,
+    conflicts: Vec<String>,
+    items: Vec<HealthItem>,
+    /// Скорость видео YouTube и канала, байт/с — если YouTube включён.
+    yt_speed: Option<(Option<u64>, Option<u64>)>,
+}
+
+/// Проверка всех включённых пресетов напрямую (мимо VPN). Пресеты проверяются параллельно.
+/// `own_domains` — проверять ли «Свои домены» (для отчёта, который уходит в Discord, — нет).
+fn check_health(state: &AppState, iface: Option<&str>, own_domains: bool) -> Health {
+    let settings = state.settings.lk().clone();
+    let running = state.engine.lk().status().state == proryv_core::engine::EngineState::Running;
+    let en = is_en(state);
+    let all = base::strategies();
+    let presets = base::presets();
+    let yt = settings.enabled_presets.iter().any(|p| p == "youtube");
+    let (mut items, yt_speed) = std::thread::scope(|s| {
+        let jobs: Vec<_> = settings
+            .enabled_presets
+            .iter()
+            .map(|p| {
+                let (settings, all, presets) = (&settings, &all, &presets);
+                s.spawn(move || {
+                    let chosen = settings.strategy_override.iter().find(|(id, _)| id == p).map(|(_, s)| s.clone());
+                    let sid = chosen.clone().or_else(|| presets.iter().find(|x| &x.id == p).and_then(|x| x.strategies.first().cloned())).unwrap_or_default();
+                    let strategy = all.iter().find(|s| s.id == sid).map_or(sid.clone(), |s| s.name.clone());
+                    let urls = if p == "universal" && !own_domains { vec![] } else { autotune::urls_for(p, settings) };
+                    let u: Vec<&str> = urls.iter().map(String::as_str).collect();
+                    let (opened, _, checks) = if u.is_empty() { (0, 0, vec![]) } else { autotune::check_all(&u, iface) };
+                    let failed = checks.iter().filter(|c| !c.ok).map(|c| (c.url.split('/').nth(2).unwrap_or("").to_string(), c.curl_error)).collect();
+                    HealthItem { preset: p.clone(), title: preset_title(p, en), strategy, manual: chosen.is_some(), opened, total: u.len(), failed, slow: false, verdict: "none" }
+                })
+            })
+            .collect();
+        let items = jobs.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>();
+        // Скорость — после проверки сайтов, чтобы параллельные запросы не занимали канал.
+        let speed = yt.then(|| {
+            let probe = autotune::speed_probe("youtube").expect("youtube probe");
+            let v = s.spawn(move || autotune::speed_check(&probe, iface));
+            let rf = autotune::speed_check(&autotune::REF_SPEED, iface);
+            (v.join().ok().flatten(), rf)
+        });
+        (items, speed)
+    });
+    for i in &mut items {
+        i.slow = i.preset == "youtube" && yt_speed.is_some_and(|(v, rf)| autotune::is_slow(v, rf));
+        i.verdict = autotune::health_verdict(i.opened, i.total, i.slow);
+    }
+    Health { running, elevated: is_elevated(), conflicts: check_conflicts().into_iter().map(|c| c.name).collect(), items, yt_speed }
+}
+
+/// Итог простыми словами — первые строки отчёта.
+fn health_summary(h: &Health, en: bool) -> Vec<String> {
+    let tr = |ru: &'static str, e: &'static str| if en { e } else { ru };
+    let mut out = Vec::new();
+    if !h.running {
+        out.push(tr("✗ Обход выключен", "✗ Bypass is off").to_string());
+    }
+    if !h.elevated {
+        out.push(tr("✗ Нет прав администратора", "✗ Not running as administrator").to_string());
+    }
+    if !h.conflicts.is_empty() {
+        out.push(format!("✗ {}: {}", tr("Мешают другие программы обхода", "Other bypass tools interfere"), h.conflicts.join(", ")));
+    }
+    for i in &h.items {
+        let line = match i.verdict {
+            "fail" => format!("✗ {}: {}", i.title, tr("не открывается", "does not open")),
+            "partial" => format!("~ {}: {} {}/{}", i.title, tr("открывается частично", "partly opens"), i.opened, i.total),
+            "slow" => format!("~ {}: {}", i.title, tr("видео тормозит", "video is slow")),
+            _ => continue,
+        };
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(tr("✓ Всё работает", "✓ Everything works").to_string());
+    }
+    out.insert(0, tr("Итог:", "Summary:").to_string());
+    out.push(String::new());
+    out
+}
+
+/// «Проверить всё» на вкладке «Диагностика»: тут проверяются и свои домены — результат остаётся на ПК.
+#[tauri::command(async)]
+fn health_check(state: State<AppState>) -> Health {
+    #[cfg(windows)]
+    let iface = platform::windivert::direct_source_ip();
+    #[cfg(not(windows))]
+    let iface: Option<String> = None;
+    check_health(&state, iface.as_deref(), true)
+}
+
 /// Отчёт для помощи в Discord: версия, система, провайдер, пресеты, ошибки и проверка сайтов.
 /// Без личных данных: ни IP, ни своих доменов, ни имён адаптеров.
 #[tauri::command(async)]
@@ -663,29 +776,19 @@ fn diag_report(state: State<AppState>) -> String {
     #[cfg(not(windows))]
     let iface: Option<String> = None;
     r.push(format!("{}: {}", tr("Проверка напрямую мимо VPN", "Direct check bypassing VPN"), if iface.is_some() { tr("да", "yes") } else { tr("нет", "no") }));
-    let all = base::strategies();
-    for p in &settings.enabled_presets {
-        let chosen = settings.strategy_override.iter().find(|(id, _)| id == p).map(|(_, s)| s.clone());
-        let sid = chosen.clone().or_else(|| base::presets().into_iter().find(|x| &x.id == p).and_then(|x| x.strategies.first().cloned())).unwrap_or_default();
-        let name = all.iter().find(|s| s.id == sid).map_or(sid.clone(), |s| s.name.clone());
-        let urls = if p == "universal" { vec![] } else { autotune::urls_for(p, &settings) };
-        let check = if urls.is_empty() {
+    // Свои домены пользователя в отчёт не попадают — их и не проверяем.
+    let h = check_health(&state, iface.as_deref(), false);
+    r.splice(1..1, health_summary(&h, en));
+    for i in &h.items {
+        let check = if i.total == 0 {
             String::new()
         } else {
-            let u: Vec<&str> = urls.iter().map(String::as_str).collect();
-            let (ok, _, checks) = autotune::check_all(&u, iface.as_deref());
-            let fails: Vec<String> = checks.iter().filter(|c| !c.ok).map(|c| format!("{} (curl {})", c.url.split('/').nth(2).unwrap_or(""), c.curl_error)).collect();
-            format!(" · {} {ok}/{}{}", tr("открылось", "opened"), urls.len(), if fails.is_empty() { String::new() } else { format!(" · {}: {}", tr("не открылись", "failed"), fails.join(", ")) })
+            let fails: Vec<String> = i.failed.iter().map(|(host, e)| format!("{host} (curl {e})")).collect();
+            format!(" · {} {}/{}{}", tr("открылось", "opened"), i.opened, i.total, if fails.is_empty() { String::new() } else { format!(" · {}: {}", tr("не открылись", "failed"), fails.join(", ")) })
         };
-        r.push(format!("[{p}] {name}{}{check}", if chosen.is_some() { "" } else { tr(" (авто)", " (auto)") }));
+        r.push(format!("[{}] {}{}{check}", i.preset, i.strategy, if i.manual { "" } else { tr(" (авто)", " (auto)") }));
     }
-    if settings.enabled_presets.iter().any(|p| p == "youtube") {
-        let probe = autotune::speed_probe("youtube").expect("youtube probe");
-        let (v, rf) = std::thread::scope(|s| {
-            let v = s.spawn(|| autotune::speed_check(&probe, iface.as_deref()));
-            let rf = autotune::speed_check(&autotune::REF_SPEED, iface.as_deref());
-            (v.join().ok().flatten(), rf)
-        });
+    if let Some((v, rf)) = h.yt_speed {
         let kb = |x: Option<u64>| x.map_or("—".to_string(), |b| format!("{} KB/s", b / 1024));
         r.push(format!("{}: {} · {}: {}{}", tr("Скорость видео YouTube", "YouTube video speed"), kb(v), tr("канал", "line"), kb(rf),
             if autotune::is_slow(v, rf) { tr(" · МЕДЛЕННО", " · SLOW") } else { "" }));
@@ -1004,6 +1107,7 @@ pub fn run() {
             tg_info,
             tg_open,
             diag_report,
+            health_check,
             tg_test,
             check_update,
             install_update,

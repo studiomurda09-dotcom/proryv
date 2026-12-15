@@ -78,6 +78,11 @@ const mockBackend = (() => {
     set_enabled: ({ enabled: e }) => { enabled = e; started = Date.now(); return status(); },
     preview_plan: ({ host, strategyId }) => plan(host, M.strategies.find((s) => s.id === strategyId)),
     check_conflicts: () => [{ process: 'winws.exe', name: 'zapret (пример в браузере)' }],
+    health_check: () => new Promise((r) => setTimeout(() => r({ running: true, elevated: true, conflicts: [], yt_speed: [900000, 2400000], items: [
+      { preset: 'youtube', title: 'YouTube', strategy: 'Fake TS', manual: false, opened: 4, total: 4, failed: [], slow: true, verdict: 'slow' },
+      { preset: 'discord', title: 'Discord', strategy: 'Split', manual: false, opened: 4, total: 4, failed: [], slow: false, verdict: 'ok' },
+      { preset: 'general', title: 'Прочие заблокированные сайты', strategy: 'Disorder', manual: true, opened: 2, total: 3, failed: [['archive.org', 28]], slow: false, verdict: 'partial' },
+    ] }), 600)),
     diag_report: () => ['Proryv ' + M.version + ' · Microsoft Windows [Version 10.0.26200]', 'Провайдер: Example Telecom (AS64512)', 'Обход: Running', '[youtube] Fake TS + Overlap (ALT11) · открылось 4/4'].join('\n'),
     default_settings: () => ({ ...M.defaults }),
     tunnel_interfaces: () => ['sing-tun Tunnel (пример)'],
@@ -525,13 +530,69 @@ async function runDiagnose() {
   try {
     const d = await call('diagnose', { host });
     const label = { ok: 'Открывается', dpi: 'Блокировка DPI', ip: 'Блокировка по IP', dns: 'Проблема DNS', other: 'Не удалось проверить' }[d.verdict];
+    const fix = d.verdict === 'dpi' ? fixFor(d.host) : null;
     out.innerHTML = `<span class="verdict ${d.verdict}">${label}</span><div>${esc(d.message)}</div>
-      <div class="mono">${esc(d.host)} → ${esc(d.ips.join(', ') || '—')}${d.direct_path ? ' · проверено напрямую, мимо VPN' : ''}</div>`;
+      <div class="mono">${esc(d.host)} → ${esc(d.ips.join(', ') || '—')}${d.direct_path ? ' · проверено напрямую, мимо VPN' : ''}</div>
+      ${fix ? `<div class="row gap" style="margin-top:10px"><button class="btn accent" id="diag-fix">${esc(fix.label)}</button></div>` : ''}`;
+    if (fix) $('#diag-fix').onclick = fix.run;
   } catch (e) {
     out.innerHTML = `<span class="verdict ip">Ошибка</span><div>${esc(String(e))}</div>`;
   }
   $('#diag-run').disabled = false;
 }
+/* Блокировка DPI — это как раз то, что Proryv умеет обходить. Что предложить для этого сайта:
+   подобрать стратегию пресету, в который он уже входит, или добавить его в «Свои домены». */
+function fixFor(rawHost) {
+  const host = cleanHost(rawHost);
+  const covers = (dom) => { dom = dom.toLowerCase().replace(/^\*?\./, ''); return host === dom || host.endsWith('.' + dom); };
+  const on = state.settings.enabled_presets;
+  const p = state.presets.find((x) => x.id !== 'universal' && on.includes(x.id) && (x.domains || []).some(covers));
+  if (p) return { label: `Подобрать стратегию для «${p.name}»`, run: () => tunePreset(p.id) };
+  if (state.settings.custom_domains.some(covers)) return { label: 'Подобрать стратегию для «Своих доменов»', run: () => tunePreset('universal') };
+  return { label: 'Добавить в «Свои домены» и подобрать', run: () => addAndTune(host) };
+}
+
+/* ---------- Проверить всё ---------- */
+async function runHealth() {
+  const out = $('#health-out'), b = $('#health-run');
+  out.classList.remove('hidden');
+  out.innerHTML = '<span class="spin"></span> Проверяем все включённые пресеты…';
+  b.disabled = true;
+  try {
+    const h = await call('health_check');
+    const rows = [];
+    if (!h.running) rows.push(['ip', 'Обход выключен', 'Включите его большой кнопкой на главной.', 'Включить', 'power']);
+    if (!h.elevated) rows.push(['ip', 'Нет прав администратора', 'Без них Proryv не может обходить блокировки.', 'Перезапустить', 'admin']);
+    if (h.conflicts.length) rows.push(['ip', 'Мешают другие программы', `Закройте: ${h.conflicts.join(', ')}. Две программы обхода сразу мешают друг другу.`]);
+    const V = { ok: ['ok', 'Работает'], slow: ['dpi', 'Видео тормозит'], partial: ['dpi', 'Открывается частично'], fail: ['ip', 'Не открывается'] };
+    for (const i of h.items) {
+      if (!V[i.verdict]) continue;
+      const fails = i.failed.map(([host]) => host).join(', ');
+      const sub = i.verdict === 'ok' ? `Открылось ${i.opened} из ${i.total}`
+        : i.verdict === 'slow' ? 'Сайт открывается, но видео грузится медленнее, чем позволяет канал.'
+        : `Открылось ${i.opened} из ${i.total}${fails ? ` · не открылись: ${fails}` : ''}`;
+      rows.push([V[i.verdict][0], `${i.title}: ${V[i.verdict][1]}`, sub, i.verdict === 'ok' ? '' : 'Подобрать', 'tune:' + i.preset]);
+    }
+    const bad = rows.filter((r) => r[0] !== 'ok').length;
+    const head = bad ? `<span class="verdict dpi">Нашли проблем: ${bad}</span>` : '<span class="verdict ok">Всё работает</span>';
+    out.innerHTML = head + rows.map(([v, title, sub, btn, act]) => `<div class="row gap health-row">
+      <span class="verdict ${v}">${v === 'ok' ? '✓' : '✗'}</span>
+      <div style="flex:1"><b>${esc(title)}</b><small style="display:block">${esc(sub)}</small></div>
+      ${btn ? `<button class="btn" data-health="${esc(act)}">${esc(btn)}</button>` : ''}</div>`).join('')
+      + '<div class="row gap" style="margin-top:10px"><button class="btn" id="health-report">Собрать отчёт для Discord</button></div>';
+    out.querySelectorAll('[data-health]').forEach((x) => (x.onclick = () => {
+      const a = x.dataset.health;
+      if (a === 'power') { showPage('home'); togglePower(); }
+      else if (a === 'admin') $('#btn-admin').click();
+      else tunePreset(a.slice(5));
+    }));
+    $('#health-report').onclick = diagReport;
+  } catch (e) {
+    out.innerHTML = `<span class="verdict ip">Ошибка</span><div>${esc(String(e))}</div>`;
+  }
+  b.disabled = false;
+}
+
 async function renderTunnels() {
   let list = [];
   try { list = await call('tunnel_interfaces'); } catch {}
@@ -645,9 +706,12 @@ async function tunePreset(preset) {
 async function fixSite() {
   const host = cleanHost($('#fix-host').value);
   if (!/^[a-z0-9.-]+\.[a-z0-9-]{2,}$/.test(host)) { toast('Введите адрес сайта, например rutracker.org'); return; }
+  $('#fix-host').value = '';
+  addAndTune(host);
+}
+function addAndTune(host) {
   if (!state.settings.custom_domains.includes(host)) state.settings.custom_domains = [...state.settings.custom_domains, host];
   syncControls();
-  $('#fix-host').value = '';
   toast(`${host} добавлен в «Свои домены» — подбираем обход…`);
   tunePreset('universal');
 }
@@ -1150,6 +1214,7 @@ async function init() {
   $('#act-import').onclick = importSettings;
   $('#act-export').onclick = exportSettings;
   $('#at-start').onclick = startAutotune;
+  $('#health-run').onclick = runHealth;
   $('#diag-run').onclick = runDiagnose;
   $('#diag-host').addEventListener('keydown', (e) => e.key === 'Enter' && runDiagnose());
   onEvent('autotune', onAutotuneProgress);
