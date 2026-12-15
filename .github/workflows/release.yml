@@ -39,6 +39,19 @@ jobs:
       - name: Тесты ядра
         run: cargo test -p proryv-core
 
+      # Текст релиза и баннера обновления в программе: docs/whatsnew/<версия>.md + блок «Скачать».
+      # Первая строка файла попадает в баннер «Вышла новая версия…».
+      - name: Что нового
+        id: notes
+        shell: pwsh
+        run: |
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $f = "docs/whatsnew/$v.md"
+          if (-not (Test-Path $f)) { throw "Нет $f — напишите, что нового в $v (первая строка попадёт в баннер обновления)" }
+          $body = (Get-Content $f -Raw -Encoding utf8).Trim() + "`n`n" + (Get-Content docs/whatsnew/download.md -Raw -Encoding utf8).Trim()
+          $d = "EOF_" + [guid]::NewGuid().ToString("N")
+          "body<<$d`n$body`n$d" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -48,19 +61,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Proryv ${{ github.ref_name }}"
-          releaseBody: |
-            ## Скачать
-            **`Proryv_…_x64-setup.exe`** — обычный установщик (рекомендуется), `.msi` — для тех, кому так привычнее.
-            Если Proryv уже стоит, обновляться не нужно: программа сама предложит обновление.
-
-            **Первый запуск:** разрешите права администратора, затем «Автоподбор» → «Подобрать» и большая кнопка на главной.
-            Если Защитник Windows ругается на драйвер WinDivert: «Подробнее» → «Выполнить в любом случае».
-            Не запускайте одновременно zapret или GoodbyeDPI.
-            Помощь и новости — в Discord: https://discord.gg/SzRm7GNyU9
-
-            ## Download
-            Get **`Proryv_…_x64-setup.exe`** (or the `.msi`). Existing installs update themselves from inside the app.
-            First run: allow administrator rights, then Auto-tune → Find, and press the big button on Home.
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
           updaterJsonPreferNsis: true
