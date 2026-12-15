@@ -303,9 +303,10 @@ html[lang="en"] .toggle:has(input:checked)::after { content: "On"; }
 .at-row.best { border-color: var(--accent); }
 .at-row .n { text-align: right; color: var(--text-2); font-size: 12px; }
 .at-row .st { width: 22px; height: 22px; display: grid; place-items: center; }
-.spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--control-hover); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+.spin { display: inline-block; vertical-align: -3px; margin-right: 6px; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--control-hover); border-top-color: var(--accent); animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .at-summary, .diag-out { margin-top: 10px; }
+.cards > .diag-out { margin-top: 0; }
 .at-summary:has(#at-share) { display: flex; align-items: center; gap: 12px; }
 .verdict { display: inline-block; font-size: 12px; padding: 2px 10px; border-radius: 99px; margin-bottom: 6px; font-weight: 600; }
 .verdict.ok { background: rgba(108,203,95,.18); color: var(--ok); }
