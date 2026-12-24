@@ -177,7 +177,7 @@ const I18N_EN = {
   'Главная фишка: программа сама находит дыру в DPI вашего провайдера и чинит обход, когда провайдер что-то меняет.':
     'The main feature: Proryv finds a hole in your provider’s DPI and repairs the bypass when the provider changes something.',
   'Подобрать стратегию': 'Find a strategy', 'Подобрать': 'Find', 'Подбираем…': 'Searching…',
-  'Перебирает методы и проверяет сайты напрямую, мимо VPN. Лучшая стратегия сохранится сама. 1–3 минуты.': 'Tries methods and checks sites directly, bypassing any VPN. The best strategy is saved automatically. 1–3 minutes.',
+  'Перебирает методы и проверяет сайты напрямую, мимо VPN. Лучшая стратегия сохранится сама. 1–3 минуты, с «Живым обходом» — до 5.': 'Tries methods and checks sites directly, bypassing any VPN. The best strategy is saved automatically. 1–3 minutes, up to 5 with “Live bypass”.',
   'Самолечение': 'Self-healing',
   'Proryv следит за соединениями: если по пресету много повторных попыток (сайт перестал открываться), он сам переподберёт стратегию — не чаще раза в 15 минут.':
     'Proryv watches connections: if a preset gets many retries (a site stopped opening), it re-tunes the strategy by itself — at most once every 15 minutes.',

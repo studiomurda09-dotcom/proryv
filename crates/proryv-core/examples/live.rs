@@ -30,7 +30,7 @@ fn main() {
         let urls = urls_for(p, &s);
         let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
         println!("[{p}]");
-        let mut run = |name: &str, r: Result<(), String>, t: &mut OwnEngine| match r {
+        let run = |name: &str, r: Result<(), String>, t: &mut OwnEngine| match r {
             Ok(()) => show(name, &t.measure(&urls, None, iface.as_deref()), urls.len()),
             Err(e) => println!("  {name}: ошибка {e}"),
         };
