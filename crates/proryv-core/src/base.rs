@@ -47,6 +47,12 @@ static BASE: RwLock<Option<Base>> = RwLock::new(None);
 static ISP: RwLock<Option<Isp>> = RwLock::new(None);
 /// Свои стратегии из режима разработчика: (все, id включённых).
 static CUSTOM: RwLock<(Vec<Strategy>, Vec<String>)> = RwLock::new((Vec::new(), Vec::new()));
+/// Стратегии, собранные «Живым обходом».
+static LIVE: RwLock<Vec<crate::config::LiveStrategy>> = RwLock::new(Vec::new());
+
+pub fn set_live(list: &[crate::config::LiveStrategy]) {
+    *LIVE.write().unwrap() = list.iter().filter(|l| check_strategy(&l.strategy).is_ok()).cloned().collect();
+}
 
 /// Подключить свои стратегии. Неверные (за пределами лимитов) молча не берутся.
 pub fn set_custom(list: &[crate::config::CustomStrategy]) {
@@ -82,6 +88,11 @@ fn find_isp(b: &Base, asn: u32) -> Option<IspEntry> {
 pub fn strategies() -> Vec<Strategy> {
     let mut all = strategies_with(base().as_ref());
     all.extend(CUSTOM.read().unwrap().0.iter().cloned());
+    for l in LIVE.read().unwrap().iter() {
+        if !all.iter().any(|s| s.id == l.strategy.id) {
+            all.push(l.strategy.clone());
+        }
+    }
     all
 }
 fn strategies_with(b: Option<&Base>) -> Vec<Strategy> {
@@ -106,6 +117,11 @@ pub fn presets() -> Vec<Preset> {
     let enabled = CUSTOM.read().unwrap().1.clone();
     for p in &mut all {
         p.strategies.extend(enabled.iter().cloned());
+        for l in LIVE.read().unwrap().iter().filter(|l| l.preset == p.id) {
+            if !p.strategies.contains(&l.strategy.id) {
+                p.strategies.push(l.strategy.id.clone());
+            }
+        }
     }
     all
 }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Settings,
     engine::{Engine, RunConfig},
+    live::{self, Gene},
     platform::{self, Filter},
 };
 
@@ -57,12 +58,35 @@ pub struct Check {
     pub ms: u64,
     /// Код ошибки curl (6 — DNS, 7 — нет соединения, 28 — таймаут, 35 — TLS…).
     pub curl_error: i32,
+    /// Почему не открылось: "dns" | "ip" (сервер недоступен даже по TCP) | "dpi" | "other"; "" — открылось.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Причина по тому, до какого шага дошёл curl.
+fn reason(err: i32, connected: bool, remote: &str) -> &'static str {
+    if err == 0 {
+        ""
+    } else if err == 6 || (!remote.is_empty() && bogus_ip(remote)) {
+        "dns"
+    } else if connected {
+        "dpi"
+    } else if matches!(err, 7 | 28) {
+        "ip"
+    } else {
+        "other"
+    }
+}
+
+/// Адрес-заглушка, который подставляет DNS провайдера.
+fn bogus_ip(ip: &str) -> bool {
+    ["0.", "127.", "10."].iter().any(|p| ip.starts_with(p)) || ip == "195.208.4.1"
 }
 
 /// Один HTTPS-запрос. `iface` — IP адаптера, к которому привязать запрос.
 pub fn curl_check(url: &str, iface: Option<&str>, timeout_s: u32) -> Check {
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["-s", "-o", "NUL", "-m", &timeout_s.to_string(), "--connect-timeout", "5", "-w", "%{http_code} %{time_total}"]);
+    cmd.args(["-s", "-o", "NUL", "-m", &timeout_s.to_string(), "--connect-timeout", "5", "-w", "%{http_code} %{time_total} %{time_connect} %{remote_ip}"]);
     if let Some(ip) = iface {
         cmd.args(["--interface", ip]);
     }
@@ -72,17 +96,18 @@ pub fn curl_check(url: &str, iface: Option<&str>, timeout_s: u32) -> Check {
         cmd.creation_flags(0x0800_0000);
     }
     let out = cmd.arg(url).output();
-    let (code, ms, err) = match out {
+    let (code, ms, err, connected, remote) = match out {
         Ok(o) => {
             let s = String::from_utf8_lossy(&o.stdout);
             let mut it = s.split_whitespace();
             let code = it.next().and_then(|c| c.parse().ok()).unwrap_or(0);
             let secs: f64 = it.next().and_then(|c| c.parse().ok()).unwrap_or(0.0);
-            (code, (secs * 1000.0) as u64, o.status.code().unwrap_or(-1))
+            let connected = it.next().and_then(|c| c.parse::<f64>().ok()).is_some_and(|t| t > 0.0);
+            (code, (secs * 1000.0) as u64, o.status.code().unwrap_or(-1), connected, it.next().unwrap_or("").to_string())
         }
-        Err(_) => (0, 0, -1),
+        Err(_) => (0, 0, -1, false, String::new()),
     };
-    Check { url: url.to_string(), ok: err == 0 && code > 0, code, ms, curl_error: err }
+    Check { url: url.to_string(), ok: err == 0 && code > 0, code, ms, curl_error: err, reason: reason(err, connected, &remote).into() }
 }
 
 /// Замер скорости «как у видео». Видео YouTube идёт с `rrN---sn-….googlevideo.com`,
@@ -210,12 +235,33 @@ pub struct Outcome {
     pub direct_ip: Option<String>,
     /// Скорость канала (тот же файл без торможения), байт/с.
     pub ref_speed: Option<u64>,
+    /// Сайты, которым обход не поможет (закрыты по IP или подменён DNS): (сайт, причина).
+    #[serde(default)]
+    pub blocked: Vec<(String, String)>,
+    /// Лучшую стратегию «Живой обход» собрал сам — её надо сохранить.
+    #[serde(default)]
+    pub made: Option<crate::strategy::Strategy>,
+}
+
+/// Один замер: сколько открылось, за сколько мс, скорость видео и подробности по сайтам.
+#[derive(Clone, Debug, Default)]
+pub struct Measured {
+    pub ok: usize,
+    pub ms: u64,
+    pub speed: Option<u64>,
+    pub checks: Vec<Check>,
 }
 
 /// Как включать стратегию на время проверки.
 pub trait Trial {
     /// `sid: None` — сайты пресета без обхода (замер «как есть»).
     fn apply(&mut self, preset_id: &str, sid: Option<&str>) -> Result<(), String>;
+    /// Включить стратегию, которой ещё нет в списках (собрана «Живым обходом»).
+    fn apply_new(&mut self, preset_id: &str, s: &crate::strategy::Strategy) -> Result<(), String>;
+    /// Открыть сайты с тем, что сейчас включено.
+    fn measure(&mut self, urls: &[&str], probe: Option<&SpeedProbe>, iface: Option<&str>) -> Measured {
+        measure(urls, probe, iface)
+    }
 }
 
 /// Отдельный движок только для проверяемого пресета — когда основной выключен.
@@ -232,20 +278,38 @@ impl OwnEngine {
 
 impl Trial for OwnEngine {
     fn apply(&mut self, preset_id: &str, sid: Option<&str>) -> Result<(), String> {
+        self.start(preset_id, sid, None)
+    }
+
+    fn apply_new(&mut self, preset_id: &str, s: &crate::strategy::Strategy) -> Result<(), String> {
+        self.start(preset_id, None, Some(s))
+    }
+}
+
+impl OwnEngine {
+    fn start(&mut self, preset_id: &str, sid: Option<&str>, new: Option<&crate::strategy::Strategy>) -> Result<(), String> {
         if let Some(mut e) = self.engine.take() {
             e.stop();
         }
-        let Some(sid) = sid else { return Ok(()) };
+        if sid.is_none() && new.is_none() {
+            return Ok(());
+        }
         let s = Settings {
             enabled_presets: vec![preset_id.to_string()],
-            strategy_override: vec![(preset_id.to_string(), sid.to_string())],
+            strategy_override: sid.map(|sid| (preset_id.to_string(), sid.to_string())).into_iter().collect(),
             custom_domains: self.base.custom_domains.clone(),
             excluded_domains: self.base.excluded_domains.clone(),
             random_fakes: self.base.random_fakes,
             block_quic: self.base.block_quic,
             ..Default::default()
         };
-        let cfg = RunConfig::from_settings(&s);
+        let mut cfg = RunConfig::from_settings(&s);
+        if let Some(new) = new {
+            for r in &mut cfg.rules {
+                r.strategy = new.clone();
+                r.fallbacks.clear();
+            }
+        }
         let filter: Filter = cfg.filter();
         let io = platform::open_default(&filter).map_err(|e| e.to_string())?;
         let mut engine = Engine::default();
@@ -257,11 +321,11 @@ impl Trial for OwnEngine {
 }
 
 /// Открыть адреса и замерить скорость — всё параллельно.
-fn measure(urls: &[&str], probe: Option<&SpeedProbe>, iface: Option<&str>) -> (usize, u64, Option<u64>) {
+fn measure(urls: &[&str], probe: Option<&SpeedProbe>, iface: Option<&str>) -> Measured {
     std::thread::scope(|s| {
         let speed = probe.map(|p| s.spawn(move || speed_check(p, iface)));
-        let (ok, ms, _) = check_all(urls, iface);
-        (ok, ms, speed.and_then(|j| j.join().ok().flatten()))
+        let (ok, ms, checks) = check_all(urls, iface);
+        Measured { ok, ms, speed: speed.and_then(|j| j.join().ok().flatten()), checks }
     })
 }
 
@@ -344,42 +408,112 @@ pub fn run(
     let baseline = baseline.filter(|id| names.contains_key(*id));
     trial.apply(preset_id, baseline)?;
     let ref_speed = probe.as_ref().and_then(|_| speed_check(&REF_SPEED, iface.as_deref()));
-    let (base_ok, base_ms, base_speed) = measure(&urls, probe.as_ref(), iface.as_deref());
+    let mut base_m = trial.measure(&urls, probe.as_ref(), iface.as_deref());
+
+    // Сайты, закрытые по IP, никакая стратегия не откроет: убираем их, иначе перебор шёл бы впустую
+    // до конца, а рабочая стратегия считалась бы «частичной». Один сбой бывает случайным — перепроверяем.
+    let hopeless = |m: &Measured| -> Vec<(String, String)> {
+        m.checks.iter().filter(|c| c.reason == "ip" || c.reason == "dns").map(|c| (c.url.clone(), c.reason.clone())).collect()
+    };
+    let mut blocked = hopeless(&base_m);
+    if !blocked.is_empty() {
+        let again: Vec<&str> = blocked.iter().map(|(u, _)| u.as_str()).collect();
+        let still = hopeless(&trial.measure(&again, None, iface.as_deref()));
+        blocked.retain(|(u, _)| still.iter().any(|(s, _)| s == u));
+    }
+    let urls: Vec<&str> = urls.into_iter().filter(|u| !blocked.iter().any(|(b, _)| b == u)).collect();
+    base_m.ok = base_m.ok.min(urls.len());
+    let of = urls.len();
+    let site = |u: &str| u.split('/').nth(2).unwrap_or(u).to_string();
+    let blocked: Vec<(String, String)> = blocked.into_iter().map(|(u, r)| (site(&u), r)).collect();
+
     let base_name = if baseline.is_some() { "Текущая стратегия" } else { "Без обхода" };
     let p = Progress {
         preset: preset_id.into(), strategy: "baseline".into(), strategy_name: base_name.into(),
-        index: 0, total, ok: base_ok, of: urls.len(), ms: base_ms, done: false, speed: base_speed,
+        index: 0, total: if of == 0 { 1 } else { total }, ok: base_m.ok, of, ms: base_m.ms, done: false, speed: base_m.speed,
     };
     on_progress(&p);
     results.push(p);
+    if of == 0 {
+        trial.apply(preset_id, baseline)?;
+        return Ok(Outcome {
+            preset: preset_id.into(), baseline_ok: 0, of, best: None, best_name: None, results, direct_ip: iface, ref_speed, blocked, made: None,
+        });
+    }
 
+    let good = |m: &Measured| m.ok == of && m.ms < 3000 && fast_enough(m.speed, ref_speed);
+    // Повторить удачный замер: одна удача бывает случайной. Неудачный повтор возвращаем как итог.
+    let confirm = |trial: &mut dyn Trial, first: Measured| -> (Measured, bool) {
+        for _ in 1..passes {
+            let m = trial.measure(&urls, probe.as_ref(), iface.as_deref());
+            if m.ok != of || !fast_enough(m.speed, ref_speed) {
+                return (m, false);
+            }
+        }
+        (first, true)
+    };
+
+    let mut found = false;
     for (i, sid) in order.iter().enumerate() {
         trial.apply(preset_id, Some(sid))?;
-        let (ok, ms, speed) = measure(&urls, probe.as_ref(), iface.as_deref());
-        let p = Progress {
+        let m = trial.measure(&urls, probe.as_ref(), iface.as_deref());
+        let mut p = Progress {
             preset: preset_id.into(), strategy: sid.clone(), strategy_name: names.get(sid).cloned().unwrap_or_default(),
-            index: i + 1, total, ok, of: urls.len(), ms, done: false, speed,
+            index: i + 1, total, ok: m.ok, of, ms: m.ms, done: false, speed: m.speed,
         };
         on_progress(&p);
+        if good(&m) {
+            let (m, stable) = confirm(trial, m);
+            (p.ok, p.speed) = (m.ok, m.speed);
+            found = stable;
+        }
         results.push(p);
-        // Всё открылось быстро — проверяем ещё раз (одна удача бывает случайной) и заканчиваем.
-        if ok == urls.len() && ms < 3000 && fast_enough(speed, ref_speed) {
-            let mut stable = true;
-            for _ in 1..passes {
-                let (ok2, _, speed2) = measure(&urls, probe.as_ref(), iface.as_deref());
-                if ok2 != urls.len() || !fast_enough(speed2, ref_speed) {
-                    // Повтор не прошёл — засчитываем худший замер и ищем дальше.
-                    if let Some(last) = results.last_mut() {
-                        last.ok = ok2;
-                        last.speed = speed2;
-                    }
-                    stable = false;
+        if found {
+            break;
+        }
+    }
+
+    // Готовые не подошли — собираем свою: сначала приёмы по одному, потом скрещиваем удачные.
+    let mut made: Vec<crate::strategy::Strategy> = Vec::new();
+    if base.live && !found && base_m.ok < of {
+        let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        // Самолечение идёт в фоне и не должно занимать сеть надолго.
+        let limit = if baseline.is_some() { LIVE_TRIES_HEAL } else { LIVE_TRIES };
+        let mut seen: std::collections::HashSet<Gene> = Gene::primitives().into_iter().collect();
+        let mut scored: Vec<(usize, u64, Gene)> = Vec::new();
+        let mut queue = Gene::primitives();
+        let (mut done, mut round, shown) = (0, 0, results.len());
+        while !found && done < limit && !queue.is_empty() {
+            for g in std::mem::take(&mut queue) {
+                if done >= limit || found {
                     break;
                 }
+                done += 1;
+                let s = g.strategy();
+                trial.apply_new(preset_id, &s)?;
+                let m = trial.measure(&urls, probe.as_ref(), iface.as_deref());
+                let mut p = Progress {
+                    preset: preset_id.into(), strategy: s.id.clone(), strategy_name: s.name.clone(),
+                    index: shown + done - 1, total: shown + limit, ok: m.ok, of, ms: m.ms, done: false, speed: m.speed,
+                };
+                on_progress(&p);
+                scored.push((m.ok, m.ms, g));
+                if good(&m) {
+                    let (m, stable) = confirm(trial, m);
+                    (p.ok, p.speed) = (m.ok, m.speed);
+                    found = stable;
+                }
+                results.push(p);
+                made.push(s);
             }
-            if stable {
-                break;
+            round += 1;
+            if round == 1 {
+                queue = live::pairs(&scored.iter().map(|(ok, _, g)| (*ok, *g)).collect::<Vec<_>>(), &mut seen);
+                continue;
             }
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let ranked: Vec<Gene> = scored.iter().map(|(_, _, g)| *g).collect();
+            queue = live::next_generation(&ranked, &mut seen, 6, &mut seed);
         }
     }
     trial.apply(preset_id, baseline)?;
@@ -390,29 +524,35 @@ pub fn run(
         .iter()
         .filter(|r| r.strategy != "baseline")
         // Лучше, чем без обхода: открылось больше сайтов или всё открылось и так, но видео заметно быстрее.
-        .filter(|r| better(r.ok, r.speed, base_ok, base_speed))
+        .filter(|r| better(r.ok, r.speed, base_m.ok, base_m.speed))
         .max_by(|a, b| a.ok.cmp(&b.ok).then(bucket(a).cmp(&bucket(b))).then(b.ms.cmp(&a.ms)));
     // Самолечение: если связь пропала, пока мерили текущую стратегию, любая следующая окажется «лучше»,
     // и обход переключился бы на случайную. Поэтому перед сменой меряем текущую ещё раз.
     let best = match (baseline, best) {
         (Some(_), Some(b)) => {
-            let (ok, _, speed) = measure(&urls, probe.as_ref(), iface.as_deref());
-            better(b.ok, b.speed, ok, speed).then_some(b)
+            let m = trial.measure(&urls, probe.as_ref(), iface.as_deref());
+            better(b.ok, b.speed, m.ok, m.speed).then_some(b)
         }
         (_, b) => b,
     };
     let best = best.map(|r| (r.strategy.clone(), r.strategy_name.clone()));
     Ok(Outcome {
         preset: preset_id.into(),
-        baseline_ok: base_ok,
-        of: urls.len(),
+        baseline_ok: base_m.ok,
+        of,
+        made: best.as_ref().and_then(|(id, _)| made.into_iter().find(|s| s.id == *id)),
         best_name: best.as_ref().map(|b| b.1.clone()),
         best: best.map(|b| b.0),
         results,
         direct_ip: iface,
         ref_speed,
+        blocked,
     })
 }
+
+/// Сколько собранных стратегий пробуем: по кнопке и в самолечении.
+const LIVE_TRIES: usize = 36;
+const LIVE_TRIES_HEAL: usize = 18;
 
 // ---------------------------------------------------------------- диагностика
 
@@ -452,8 +592,7 @@ pub fn diagnose(host: &str) -> Diagnosis {
     if ips.iter().any(|ip| ip.starts_with("198.18.") || ip.starts_with("198.19.")) {
         return mk("other", "Адрес выдан VPN-клиентом (fake-IP) — сайт идёт через VPN, проверить его напрямую нельзя.".into(), None);
     }
-    let bogus = ips.iter().any(|ip| ip.starts_with("0.") || ip.starts_with("127.") || ip.starts_with("10.") || ip == "195.208.4.1");
-    if bogus {
+    if ips.iter().any(|ip| bogus_ip(ip)) {
         return mk("dns", format!("DNS вернул подменённый адрес ({}). Это DNS-блокировка — включите «Безопасный DNS» в браузере или смените DNS в Windows на 1.1.1.1.", ips[0]), None);
     }
     if !tcp_connects(&ips[0], iface.as_deref()) {
@@ -507,6 +646,79 @@ mod tests {
             self.0.push(sid.map(String::from));
             Ok(())
         }
+        fn apply_new(&mut self, _: &str, s: &crate::strategy::Strategy) -> Result<(), String> {
+            self.0.push(Some(s.id.clone()));
+            Ok(())
+        }
+    }
+
+    /// Блокировка, которую не берёт ни одна готовая стратегия: нужны сразу и разрез посередине
+    /// домена задом наперёд, и фейк с неверным seq без наложения. Один сайт закрыт по IP.
+    #[derive(Default)]
+    struct ToughDpi {
+        open: bool,
+        tries: usize,
+    }
+
+    impl ToughDpi {
+        fn passes(s: &crate::strategy::Strategy) -> bool {
+            use crate::strategy::{Desync, Fooling};
+            let fake = s.steps.iter().any(|x| matches!(x, Desync::Fake { fooling, .. } if fooling.contains(&Fooling::DataNoAck)));
+            let back = s.steps.iter().any(|x| matches!(x, Desync::MultiDisorder { .. } | Desync::FakedSplit { disorder: true, .. }));
+            fake && back
+        }
+    }
+
+    impl Trial for ToughDpi {
+        fn apply(&mut self, _: &str, sid: Option<&str>) -> Result<(), String> {
+            self.open = sid.is_some_and(|id| crate::base::strategies().iter().any(|s| s.id == id && Self::passes(s)));
+            Ok(())
+        }
+        fn apply_new(&mut self, _: &str, s: &crate::strategy::Strategy) -> Result<(), String> {
+            self.tries += 1;
+            self.open = Self::passes(s);
+            Ok(())
+        }
+        fn measure(&mut self, urls: &[&str], _: Option<&SpeedProbe>, _: Option<&str>) -> Measured {
+            let checks: Vec<Check> = urls
+                .iter()
+                .map(|u| {
+                    let by_ip = u.contains("closed");
+                    let ok = self.open && !by_ip;
+                    Check { url: u.to_string(), ok, code: 200, ms: 100, curl_error: 0, reason: if ok { "" } else if by_ip { "ip" } else { "dpi" }.into() }
+                })
+                .collect();
+            Measured { ok: checks.iter().filter(|c| c.ok).count(), ms: 100, speed: None, checks }
+        }
+    }
+
+    #[test]
+    fn live_bypass_builds_a_strategy_when_ready_ones_fail() {
+        let s = Settings { custom_domains: vec!["site.org".into(), "closed.org".into()], live: true, ..Default::default() };
+        for _ in 0..20 {
+            let mut t = ToughDpi::default();
+            let out = run("universal", &s, &[], None, &mut t, |_| {}).unwrap();
+            assert_eq!(out.blocked, [("closed.org".to_string(), "ip".to_string())]);
+            assert_eq!(out.of, 1, "закрытый по IP сайт не мешает признать стратегию полной");
+            let made = out.made.unwrap_or_else(|| panic!("не собрали за {} попыток", t.tries));
+            assert_eq!(out.best.as_deref(), Some(made.id.as_str()));
+            assert!(ToughDpi::passes(&made) && t.tries <= LIVE_TRIES);
+        }
+        let off = Settings { live: false, ..s };
+        let mut t = ToughDpi::default();
+        assert_eq!(run("universal", &off, &[], None, &mut t, |_| {}).unwrap().best, None);
+        assert_eq!(t.tries, 0, "без «Живого обхода» ничего не собираем");
+    }
+
+    #[test]
+    fn failure_reason_tells_ip_block_from_dpi() {
+        assert_eq!(reason(0, true, "1.2.3.4"), "");
+        assert_eq!(reason(28, true, "162.159.1.1"), "dpi", "соединились, а рукопожатие зависло");
+        assert_eq!(reason(35, true, "162.159.1.1"), "dpi");
+        assert_eq!(reason(28, false, "157.240.1.1"), "ip");
+        assert_eq!(reason(7, false, ""), "ip");
+        assert_eq!(reason(6, false, ""), "dns");
+        assert_eq!(reason(7, false, "10.10.0.1"), "dns");
     }
 
     /// Сайт, который сразу отказывает в соединении: проверка ничего не ждёт.

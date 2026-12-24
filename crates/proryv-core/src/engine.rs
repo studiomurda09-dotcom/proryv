@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::Settings,
     http,
+    live::{Learned, Memory},
     packet::{self, TcpInfo},
     platform::{Filter, Net, PacketIo, PlatformError},
     presets,
@@ -54,6 +55,12 @@ pub type Trial = Arc<Mutex<Option<TrialRule>>>;
 
 /// Сколько запасных стратегий пробуем для одного соединения.
 const MAX_FALLBACKS: usize = 3;
+/// «Живой обход» запоминает удачные, поэтому ему есть смысл пробовать больше.
+const MAX_FALLBACKS_LIVE: usize = 6;
+/// Обрыв, пришедший позже, уже не про ClientHello.
+const PENDING_TTL: Duration = Duration::from_secs(10);
+/// Сколько поддельных обрывов одного соединения отбрасываем самое большее.
+const MAX_FAKE_RESETS: u8 = 4;
 /// Сколько помним адрес, к которому шёл обход, чтобы резать к нему QUIC.
 const QUIC_IP_TTL: Duration = Duration::from_secs(600);
 
@@ -75,6 +82,10 @@ pub struct RunConfig {
     pub game_tcp: bool,
     pub game_udp: bool,
     pub game_nets: Vec<Net>,
+    /// «Живой обход»: смотреть на ответы серверов и запоминать, что работает.
+    pub live: bool,
+    /// Не резать QUIC, а слать перед ним фейки.
+    pub quic_fake: bool,
 }
 
 pub const DISCORD_VOICE_PORTS: [(u16, u16); 2] = [(19294, 19344), (50000, 50100)];
@@ -148,12 +159,28 @@ impl RunConfig {
                 }
             }
             ports.extend(p.tcp_ports.iter().copied());
+            if p.id == "universal" {
+                // Сайты, для которых стратегия подобрана отдельно, — перед общим правилом.
+                for (site, sid) in &s.site_strategy {
+                    let site = norm_domain(site);
+                    if let (true, Some(own)) = (domains.contains(&site), strategies.iter().find(|x| x.id == *sid)) {
+                        domains.retain(|d| *d != site);
+                        rules.push(Rule {
+                            preset_id: p.id.clone(), domains: vec![site], strategy: own.clone(), ip_id_zero: p.ip_id_zero,
+                            fallbacks: vec![strategy.clone()],
+                        });
+                    }
+                }
+                if domains.is_empty() {
+                    continue;
+                }
+            }
             let fallbacks = p
                 .strategies
                 .iter()
                 .filter(|id| **id != sid)
                 .filter_map(|id| strategies.iter().find(|x| x.id == *id).cloned())
-                .take(MAX_FALLBACKS)
+                .take(if s.live { MAX_FALLBACKS_LIVE } else { MAX_FALLBACKS })
                 .collect();
             rules.push(Rule { preset_id: p.id, domains, strategy, ip_id_zero: p.ip_id_zero, fallbacks });
         }
@@ -183,6 +210,8 @@ impl RunConfig {
             game_tcp: matches!(gm, "tcp" | "all") && !game_nets.is_empty(),
             game_udp: matches!(gm, "udp" | "all") && !game_nets.is_empty(),
             game_nets,
+            live: s.live,
+            quic_fake: s.quic_fake,
         }
     }
 
@@ -196,12 +225,14 @@ impl RunConfig {
             game_udp: self.game_udp,
             game_nets: self.game_nets.clone(),
             syn_ack: self.rules.iter().any(|r| r.strategy.steps.iter().any(|s| matches!(s, Desync::AutoTtl { .. }))),
+            replies: self.live,
+            quic_initial_only: self.quic_fake,
         }
     }
 
     /// Правило одного пресета для пробы на ходу (домены — как у обычного правила).
     pub fn trial_rule(s: &Settings, preset_id: &str, strategy: Option<Strategy>) -> Option<TrialRule> {
-        let one = Settings { enabled_presets: vec![preset_id.to_string()], ..s.clone() };
+        let one = Settings { enabled_presets: vec![preset_id.to_string()], site_strategy: vec![], ..s.clone() };
         let r = RunConfig::from_settings(&one).rules.into_iter().find(|r| r.preset_id == preset_id)?;
         Some(TrialRule { preset_id: r.preset_id, domains: r.domains, ip_id_zero: r.ip_id_zero, strategy })
     }
@@ -244,6 +275,8 @@ pub struct Counters {
     pub udp_desynced: AtomicU64,
     /// Соединения, которые спасли запасной стратегией после повтора ClientHello.
     pub rescued: AtomicU64,
+    /// Поддельные обрывы соединения, которые не дошли до браузера.
+    pub fake_resets: AtomicU64,
     pub last_host: Mutex<Option<String>>,
     /// По пресетам: (обработано ClientHello, из них повторных — признак, что не прошло).
     pub health: Mutex<HashMap<String, (u64, u64)>>,
@@ -260,6 +293,11 @@ pub struct Stats {
     pub quic_blocked: u64,
     #[serde(default)]
     pub rescued: u64,
+    #[serde(default)]
+    pub fake_resets: u64,
+    /// Для скольких сайтов «Живой обход» нашёл стратегию лучше основной.
+    #[serde(default)]
+    pub learned: usize,
 }
 
 #[derive(Debug)]
@@ -320,8 +358,23 @@ pub fn release_expired(held: &HeldMap, io: &dyn PacketIo) {
     }
 }
 
+/// ClientHello ушёл, ждём ответа сервера.
+struct Pending {
+    site: String,
+    strategy: String,
+    at: Instant,
+    fake_resets: u8,
+    /// Что уже пробовали в этом соединении.
+    tried: Vec<String>,
+}
+
+pub type SharedMemory = Arc<Mutex<Memory>>;
+
 pub struct Processor {
     cfg: RunConfig,
+    memory: SharedMemory,
+    /// (v6, наш порт, порт сервера, адрес сервера) → что отправили.
+    pending: HashMap<(bool, u16, u16, u128), Pending>,
     stats: Arc<Counters>,
     held: HeldMap,
     /// Счётчик пакетов по потокам (UDP и Game Filter TCP): (proto, v6, sport, dport, dst_ip).
@@ -390,6 +443,8 @@ impl Processor {
         let seed = now.as_nanos() as u64 ^ 0x2545_f491_4f6c_dd1d ^ std::process::id() as u64;
         Processor {
             cfg,
+            memory: SharedMemory::default(),
+            pending: HashMap::new(),
             stats,
             held: HeldMap::default(),
             flows: HashMap::new(),
@@ -419,6 +474,7 @@ impl Processor {
         if self.packets % 2048 == 0 {
             self.flows.retain(|_, v| now - v.1 < Duration::from_secs(120));
             self.recent.retain(|_, v| now - v.0 < Duration::from_secs(20));
+            self.pending.retain(|_, v| now - v.at < PENDING_TTL * 2);
             self.quic_ips.retain(|_, t| now - *t < QUIC_IP_TTL);
             self.server_ttl.retain(|_, v| now - v.1 < Duration::from_secs(600));
         }
@@ -540,6 +596,9 @@ impl Processor {
         }
 
         if self.cfg.block_quic && packet::is_quic(pkt) && self.quic_should_drop(pkt, now) {
+            if self.cfg.quic_fake {
+                return self.quic_with_fakes(pkt, addr, now);
+            }
             self.stats.quic_blocked.fetch_add(1, Relaxed);
             return out;
         }
@@ -549,6 +608,14 @@ impl Processor {
             self.server_ttl.insert(ip, (ttl, now));
             out.push(pass(pkt, addr));
             return out;
+        }
+        if self.cfg.live {
+            if let Some((kind, ip, ttl, info)) = packet::reply(pkt) {
+                if self.on_reply(kind, ip, ttl, &info, now) {
+                    out.push(pass(pkt, addr));
+                }
+                return out;
+            }
         }
         if let Some(u) = packet::parse_udp(pkt) {
             out.extend(self.handle_udp(pkt, addr, u, now));
@@ -614,6 +681,65 @@ impl Processor {
         out
     }
 
+    /// Ответ сервера на наш ClientHello. `false` — пакет поддельный, браузеру его не отдаём.
+    fn on_reply(&mut self, kind: packet::Reply, ip: u128, ttl: u8, info: &TcpInfo, now: Instant) -> bool {
+        let key = (info.v6, info.dst_port, info.src_port, ip);
+        let Some(p) = self.pending.get_mut(&key) else { return true };
+        if now - p.at > PENDING_TTL {
+            self.pending.remove(&key);
+            return true;
+        }
+        let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        if kind == packet::Reply::Hello {
+            memory.succeeded(&p.site, &p.strategy, now);
+            drop(memory);
+            self.pending.remove(&key);
+            return true;
+        }
+        // Обрыв вместо ответа. Настоящий идёт тем же путём, что и SYN-ACK этого сервера, — с тем же TTL.
+        // Другой TTL — пакет вставил кто-то по дороге: не отдаём его, и повтор ClientHello уйдёт запасной стратегией.
+        let forged = self.server_ttl.get(&ip).is_some_and(|(t, _)| t.abs_diff(ttl) >= 2);
+        if forged && p.fake_resets < MAX_FAKE_RESETS {
+            p.fake_resets += 1;
+            let (site, n) = (p.site.clone(), p.fake_resets);
+            drop(memory);
+            self.stats.fake_resets.fetch_add(1, Relaxed);
+            self.log(|| format!("{site}: поддельный обрыв №{n} отброшен (TTL {ttl})"));
+            return false;
+        }
+        memory.failed(&p.site, &p.strategy, now);
+        drop(memory);
+        self.pending.remove(&key);
+        true
+    }
+
+    /// QUIC к нашим сайтам пропускаем, но перед первыми пакетами шлём фейки к разрешённому имени.
+    fn quic_with_fakes(&mut self, pkt: &[u8], addr: &[u8], now: Instant) -> Vec<Outgoing> {
+        let mut out = Vec::new();
+        if let Some(info) = packet::parse_udp(pkt) {
+            let key = (17, info.v6, info.src_port, info.dst_port, packet::dst_ip(pkt).unwrap_or(0));
+            if self.flow_index(key, now) < UDP_CUTOFF {
+                let mut rnd = [0u8; 64];
+                for c in rnd.chunks_mut(8) {
+                    self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    c.copy_from_slice(&self.seed.to_le_bytes());
+                }
+                let fake = packet::build_udp(pkt, &info, &crate::quic::build_initial("www.google.com", &rnd));
+                out.extend((0..VOICE_REPEATS).map(|_| Outgoing { data: fake.clone(), addr: addr.to_vec(), modified: true }));
+                self.stats.fakes_sent.fetch_add(VOICE_REPEATS as u64, Relaxed);
+            }
+        }
+        out.push(pass(pkt, addr));
+        out
+    }
+
+    /// Сайт для памяти: домен из списка (rr3---sn-….googlevideo.com → googlevideo.com),
+    /// чтобы выученное на одном сервере работало и для остальных.
+    fn site_of(&self, rule: usize, host: &str) -> String {
+        let host = host.to_ascii_lowercase();
+        self.cfg.rules[rule].domains.iter().filter(|d| host_matches(&host, d)).max_by_key(|d| d.len()).cloned().unwrap_or(host)
+    }
+
     /// Применить стратегию, если сайт из наших списков. `None` — не трогаем.
     fn try_desync(&mut self, pkt: &[u8], info: &TcpInfo, payload: &[u8], addr: &[u8]) -> Option<Vec<Outgoing>> {
         let host = tls::parse_sni(payload).map(|s| s.host).or_else(|| http::parse_host(payload).map(|h| h.host))?;
@@ -650,12 +776,45 @@ impl Processor {
         let (strategy, rescue) = match (trial, idx) {
             (Some((_, Some(s), _)), _) => (s, false),
             (None, Some(i)) => {
+                let site = self.cfg.live.then(|| self.site_of(i, &host));
                 let r = &self.cfg.rules[i];
-                if retrans && !r.fallbacks.is_empty() {
-                    (r.fallbacks[(tries as usize - 1) % r.fallbacks.len()].clone(), true)
-                } else {
-                    (r.strategy.clone(), false)
+                let mut first = 0;
+                if let Some(site) = &site {
+                    let now = Instant::now();
+                    let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+                    // Прошлая попытка этого же соединения осталась без ответа — засчитываем ей неудачу.
+                    if retrans {
+                        if let Some(p) = packet::dst_ip(pkt).and_then(|ip| self.pending.get(&(info.v6, info.src_port, info.dst_port, ip))) {
+                            memory.failed(&p.site, &p.strategy, now);
+                        }
+                    }
+                    let ids: Vec<&str> = std::iter::once(&r.strategy).chain(&r.fallbacks).map(|s| s.id.as_str()).collect();
+                    first = memory.pick(site, &ids, now);
                 }
+                let all = 1 + r.fallbacks.len();
+                let get = |n: usize| if n == 0 { &r.strategy } else { &r.fallbacks[n - 1] };
+                let key = packet::dst_ip(pkt).map(|ip| (info.v6, info.src_port, info.dst_port, ip));
+                // Повтор: сначала выбранная, потом остальные — но не то, что в этом соединении уже не прошло.
+                let mut tried = match key.and_then(|k| self.pending.get(&k)) {
+                    Some(p) if retrans => p.tried.clone(),
+                    _ => vec![],
+                };
+                let n = if !retrans {
+                    first
+                } else if site.is_some() {
+                    std::iter::once(first).chain(0..all).find(|n| !tried.contains(&get(*n).id)).unwrap_or(tries as usize % all)
+                } else if all > 1 {
+                    1 + (tries as usize - 1) % (all - 1)
+                } else {
+                    0
+                };
+                let s = get(n).clone();
+                if let (Some(site), Some(key)) = (site, key) {
+                    let fake_resets = if retrans { self.pending.get(&key).map_or(0, |p| p.fake_resets) } else { 0 };
+                    tried.push(s.id.clone());
+                    self.pending.insert(key, Pending { site, strategy: s.id.clone(), at: Instant::now(), fake_resets, tried });
+                }
+                (s, retrans && all > 1)
             }
             _ => return None,
         };
@@ -795,9 +954,18 @@ pub struct Engine {
     error: Arc<Mutex<Option<String>>>,
     trial: Trial,
     pub trace: Option<Trace>,
+    memory: SharedMemory,
 }
 
 impl Engine {
+    /// Чему «Живой обход» научился — и как вернуть это после перезапуска.
+    pub fn learned(&self) -> Vec<Learned> {
+        self.memory.lock().unwrap_or_else(|e| e.into_inner()).learned()
+    }
+    pub fn restore_learned(&self, list: &[Learned]) {
+        self.memory.lock().unwrap_or_else(|e| e.into_inner()).restore(list);
+    }
+
     /// Поставить (или снять) пробную стратегию пресета прямо в работающем движке.
     pub fn set_trial(&self, t: Option<TrialRule>) {
         *self.trial.lock().unwrap() = t;
@@ -812,9 +980,11 @@ impl Engine {
             self.stats = Arc::new(Counters::default());
         }
         self.presets = cfg.rules.iter().map(|r| r.preset_id.clone()).collect();
+        self.presets.dedup();
         let mut proc = Processor::new(cfg, self.stats.clone());
         proc.trace = self.trace.clone();
         proc.trial = self.trial.clone();
+        proc.memory = self.memory.clone();
         let (held, io3, stop) = (proc.held(), io.clone(), Arc::new(AtomicBool::new(false)));
         let stop2 = stop.clone();
         let watchdog = std::thread::Builder::new()
@@ -898,6 +1068,8 @@ impl Engine {
                 last_host: self.stats.last_host.lock().unwrap().clone(),
                 quic_blocked: self.stats.quic_blocked.load(Relaxed),
                 rescued: self.stats.rescued.load(Relaxed),
+                fake_resets: self.stats.fake_resets.load(Relaxed),
+                learned: self.memory.lock().unwrap_or_else(|e| e.into_inner()).learned().len(),
             },
             demo: false,
         }
@@ -1215,6 +1387,92 @@ mod tests {
         assert_ne!(first.len(), second.len(), "повтор ушёл другой стратегией");
         // Настоящие данные в повторе те же самые.
         assert_eq!(reassemble(&second).len(), pkt.len() - packet::parse_tcp(&pkt).unwrap().payload_off());
+    }
+
+    /// Ответ сервера на пакет `out`: адреса и порты наоборот.
+    fn answer(out: &[u8], flags: u8, ttl: u8, data: &[u8]) -> Vec<u8> {
+        let i = packet::parse_tcp(out).unwrap();
+        let mut p = out[..i.ip_hdr_len + 20].to_vec();
+        p.extend_from_slice(data);
+        let (src, dst): ([u8; 4], [u8; 4]) = (out[12..16].try_into().unwrap(), out[16..20].try_into().unwrap());
+        p[12..16].copy_from_slice(&dst);
+        p[16..20].copy_from_slice(&src);
+        p[8] = ttl;
+        let len = p.len() as u16;
+        p[2..4].copy_from_slice(&len.to_be_bytes());
+        let t = i.ip_hdr_len;
+        p[t..t + 2].copy_from_slice(&i.dst_port.to_be_bytes());
+        p[t + 2..t + 4].copy_from_slice(&i.src_port.to_be_bytes());
+        p[t + 12] = 5 << 4;
+        p[t + 13] = flags;
+        p
+    }
+    const SERVER_HELLO: [u8; 9] = [22, 3, 3, 0, 80, 2, 0, 0, 76];
+
+    fn live() -> (Processor, Settings) {
+        let s = Settings { enabled_presets: vec!["youtube".into()], live: true, ..Default::default() };
+        (Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default())), s)
+    }
+
+    #[test]
+    fn live_mode_learns_from_replies_and_starts_with_what_worked() {
+        let (mut p, _) = live();
+        // Два соединения подряд: основная без ответа, повтор запасной — сервер отвечает.
+        for seq in [1000, 2000] {
+            let pkt = make_v4(&tls::build_client_hello("rr1---sn-aaa.googlevideo.com"), seq);
+            p.handle(&pkt, &[0; 80]);
+            p.handle(&pkt, &[0; 80]);
+            let hello = answer(&pkt, 0x18, 57, &SERVER_HELLO);
+            assert_eq!(p.handle(&hello, &[0; 80]).len(), 1, "ответ сервера доходит до браузера");
+        }
+        p.handle(&make_v4(&tls::build_client_hello("rr9---sn-bbb.googlevideo.com"), 9000), &[0; 80]);
+        let learned = p.memory.lock().unwrap().learned();
+        assert_eq!(learned.len(), 1);
+        assert_eq!(learned[0].site, "googlevideo.com", "выученное действует на все серверы видео");
+        assert_ne!(learned[0].strategy, p.cfg.rules[0].strategy.id);
+    }
+
+    #[test]
+    fn forged_reset_is_dropped_but_real_one_passes() {
+        let (mut p, _) = live();
+        let pkt = make_v4(&tls::build_client_hello("www.youtube.com"), 1000);
+        p.handle(&answer(&pkt, 0x12, 57, &[]), &[0; 80]); // SYN-ACK настоящего сервера
+        p.handle(&pkt, &[0; 80]);
+        assert!(p.handle(&answer(&pkt, 0x04, 121, &[]), &[0; 80]).is_empty(), "TTL не тот — подделка");
+        assert_eq!(p.handle(&answer(&pkt, 0x04, 57, &[]), &[0; 80]).len(), 1, "обрыв от самого сервера не прячем");
+        assert_eq!(p.stats.fake_resets.load(Relaxed), 1);
+        // Чужое соединение не трогаем, какой бы TTL ни был.
+        let other = make_v4(&tls::build_client_hello("example.org"), 5000);
+        assert_eq!(p.handle(&answer(&other, 0x04, 200, &[]), &[0; 80]).len(), 1);
+    }
+
+    #[test]
+    fn one_site_can_have_its_own_strategy() {
+        let s = Settings {
+            enabled_presets: vec!["universal".into()],
+            custom_domains: vec!["a.org".into(), "b.org".into()],
+            strategy_override: vec![("universal".into(), "alt11".into())],
+            site_strategy: vec![("a.org".into(), "alt7".into()), ("removed.org".into(), "alt7".into())],
+            ..Default::default()
+        };
+        let cfg = RunConfig::from_settings(&s);
+        let sid = |h: &str| cfg.rule_index(h).map(|i| cfg.rules[i].strategy.id.clone());
+        assert_eq!(sid("www.a.org").as_deref(), Some("alt7"));
+        assert_eq!(sid("b.org").as_deref(), Some("alt11"));
+        assert_eq!(sid("removed.org"), None, "сайт убрали из списка");
+        let t = RunConfig::trial_rule(&s, "universal", None).unwrap();
+        assert_eq!(t.domains, ["a.org", "b.org"], "общий подбор проверяет все сайты");
+    }
+
+    #[test]
+    fn quic_goes_through_with_fakes_when_asked() {
+        let s = Settings { enabled_presets: vec!["youtube".into()], quic_fake: true, ..Default::default() };
+        let mut p = Processor::new(RunConfig::from_settings(&s), Arc::new(Counters::default()));
+        let quic = crate::quic::build_initial("www.youtube.com", &[7; 64]);
+        let pkt = packet::tests::make_udp4(&quic, [142, 250, 1, 1], 443);
+        let out = p.handle(&pkt, &[0; 80]);
+        assert_eq!(out.len(), VOICE_REPEATS + 1);
+        assert_eq!(out.last().unwrap().data, pkt, "сам пакет уходит без изменений");
     }
 
     #[test]

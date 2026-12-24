@@ -6,6 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use thiserror::Error;
 
 #[cfg(windows)]
+pub mod netinfo;
+#[cfg(windows)]
 pub mod windivert;
 
 #[derive(Debug, Error)]
@@ -39,6 +41,10 @@ pub struct Filter {
     pub game_nets: Vec<Net>,
     /// Перехватывать входящие SYN-ACK (для autottl): TTL ответа = число хопов.
     pub syn_ack: bool,
+    /// «Живой обход»: ещё и начало ответа сервера и обрывы — по ним видно, прошла ли стратегия.
+    pub replies: bool,
+    /// QUIC не режем, а пропускаем с фейками: нужны только первые пакеты соединения.
+    pub quic_initial_only: bool,
 }
 
 /// Диапазон адресов. IPv4 хранится как v4-mapped (`::ffff:a.b.c.d`),
@@ -163,6 +169,11 @@ pub const CONFLICT_SERVICES: &[(&str, &str)] = &[
     ("winws1", "zapret (служба)"),
     ("goodbyedpi", "GoodbyeDPI (служба)"),
 ];
+
+/// Программа из списка — сама обход DPI (а не VPN): вместе с Proryv она портит те же пакеты.
+pub fn is_rival_bypass(name: &str) -> bool {
+    !name.contains("VPN")
+}
 
 #[cfg(test)]
 mod tests {

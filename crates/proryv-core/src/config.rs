@@ -31,6 +31,15 @@ pub struct NetStrategy {
     pub strategy: String,
 }
 
+/// Стратегия, которую «Живой обход» собрал сам.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LiveStrategy {
+    pub preset: String,
+    pub strategy: Strategy,
+}
+/// Сколько собранных стратегий храним на один пресет.
+const LIVE_PER_PRESET: usize = 4;
+
 /// Сколько записей «сеть → стратегия» храним.
 const KNOWN_GOOD_CAP: usize = 60;
 
@@ -87,6 +96,26 @@ pub struct Settings {
     pub custom_strategies: Vec<CustomStrategy>,
     /// Рабочие стратегии по сетям: сменили Wi-Fi на мобильный — сразу берём ту, что работала там.
     pub known_good: Vec<NetStrategy>,
+    /// «Живой обход»: учиться на ходу и собирать стратегии, если готовые не помогли.
+    pub live: bool,
+    /// Собранные стратегии (ведёт программа, не интерфейс).
+    pub live_strategies: Vec<LiveStrategy>,
+    /// Стратегия для одного сайта из «Своих доменов»: (сайт, стратегия).
+    pub site_strategy: Vec<(String, String)>,
+    /// QUIC к YouTube: не блокировать, а пускать с фейками.
+    pub quic_fake: bool,
+    /// Включаться, даже если рядом работает другой обход (zapret, GoodbyeDPI…).
+    pub ignore_conflicts: bool,
+    /// Запасной маршрут: сайты, закрытые по IP, идут через прокси или VPN пользователя.
+    pub route: bool,
+    /// "socks5://127.0.0.1:10808" или "http://127.0.0.1:10809".
+    pub route_proxy: String,
+    pub route_domains: Vec<String>,
+    /// Доступ с телефона: прокси для устройств в той же домашней сети.
+    pub phone: bool,
+    pub phone_port: u16,
+    /// Масштаб интерфейса, %.
+    pub ui_scale: u16,
     #[serde(default)]
     pub schema: u32,
 }
@@ -124,6 +153,17 @@ impl Default for Settings {
             dev_mode: false,
             custom_strategies: vec![],
             known_good: vec![],
+            live: false,
+            live_strategies: vec![],
+            site_strategy: vec![],
+            quic_fake: false,
+            ignore_conflicts: false,
+            route: false,
+            route_proxy: String::new(),
+            route_domains: vec!["instagram.com".into(), "cdninstagram.com".into(), "facebook.com".into(), "fbcdn.net".into()],
+            phone: false,
+            phone_port: 8118,
+            ui_scale: 100,
             schema: SCHEMA,
         }
     }
@@ -181,6 +221,22 @@ impl Settings {
         self.known_good.drain(..extra);
     }
 
+    /// Сохранить собранную стратегию: новые вытесняют старые, но не те, что ещё используются.
+    pub fn keep_live(&mut self, preset: &str, strategy: Strategy) {
+        self.live_strategies.retain(|l| !(l.preset == preset && l.strategy.id == strategy.id));
+        self.live_strategies.push(LiveStrategy { preset: preset.into(), strategy });
+        while self.live_strategies.iter().filter(|l| l.preset == preset).count() > LIVE_PER_PRESET {
+            let used = |id: &str| {
+                self.known_good.iter().any(|k| k.strategy == id)
+                    || self.strategy_override.iter().any(|(_, s)| s == id)
+                    || self.site_strategy.iter().any(|(_, s)| s == id)
+            };
+            let newest = self.live_strategies.len() - 1;
+            let Some(i) = self.live_strategies.iter().enumerate().position(|(i, l)| i != newest && l.preset == preset && !used(&l.strategy.id)) else { break };
+            self.live_strategies.remove(i);
+        }
+    }
+
     /// Что работало в этой сети для пресета.
     pub fn good_for(&self, net: &str, preset: &str) -> Option<&str> {
         self.known_good.iter().find(|k| k.net == net && k.preset == preset).map(|k| k.strategy.as_str())
@@ -212,6 +268,9 @@ impl Settings {
     pub fn same_bypass(&self, o: &Settings) -> bool {
         self.enabled_presets == o.enabled_presets
             && self.strategy_override == o.strategy_override
+            && self.live == o.live
+            && self.site_strategy == o.site_strategy
+            && self.quic_fake == o.quic_fake
             && self.random_fakes == o.random_fakes
             && self.block_quic == o.block_quic
             && self.game_filter == o.game_filter

@@ -161,6 +161,37 @@ pub fn syn_ack_ttl(p: &[u8]) -> Option<(u128, u8)> {
     Some((crate::platform::ip_key(ip), ttl))
 }
 
+/// Чем ответил сервер (перехватываем только в «Живом обходе»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reply {
+    /// Начался ServerHello — рукопожатие прошло.
+    Hello,
+    /// Соединение оборвано.
+    Reset,
+}
+
+/// Входящий ответ: (что пришло, адрес сервера, TTL, разбор TCP).
+pub fn reply(p: &[u8]) -> Option<(Reply, u128, u8, TcpInfo)> {
+    use std::net::IpAddr;
+    let info = parse_tcp(p)?;
+    // Для IPv4 длину берём из заголовка: короткие кадры бывают дополнены нулями.
+    let end = if info.v6 { p.len() } else { (be16(p, 2) as usize).min(p.len()) };
+    let data = p.get(info.payload_off()..end)?;
+    let kind = if p[info.ip_hdr_len + 13] & 0x04 != 0 && data.is_empty() {
+        Reply::Reset
+    } else if data.len() > 5 && data[0] == 22 && data[1] == 3 && data[5] == 2 {
+        Reply::Hello
+    } else {
+        return None;
+    };
+    let (ip, ttl): (IpAddr, u8) = if info.v6 {
+        (<[u8; 16]>::try_from(&p[8..24]).ok()?.into(), p[7])
+    } else {
+        (<[u8; 4]>::try_from(&p[12..16]).ok()?.into(), p[8])
+    };
+    Some((kind, crate::platform::ip_key(ip), ttl, info))
+}
+
 pub fn build_udp(orig: &[u8], info: &UdpInfo, payload: &[u8]) -> Vec<u8> {
     let t = info.ip_hdr_len;
     let mut p = Vec::with_capacity(t + 8 + payload.len());

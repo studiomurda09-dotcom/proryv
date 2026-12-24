@@ -5,13 +5,11 @@ use std::{
     ffi::{c_void, CString},
     io,
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::{Duration, Instant},
 };
 
 use libloading::Library;
 
-use super::{Filter, PacketIo, PlatformError};
+use super::{netinfo, Filter, PacketIo, PlatformError};
 
 type Handle = *mut c_void;
 const INVALID_HANDLE: Handle = -1isize as Handle;
@@ -65,7 +63,8 @@ pub fn filter_string(f: &Filter) -> String {
     let ports = ports.iter().map(|p| format!("tcp.DstPort == {p}")).collect::<Vec<_>>().join(" or ");
     let mut parts = vec![format!("(tcp and ({ports}) and tcp.PayloadLength > 0)")];
     if f.block_quic {
-        let g = super::nets_condition(&super::google_nets());
+        // С фейками QUIC не режем, а пропускаем: хватает первых пакетов, иначе через нас пошло бы всё видео.
+        let g = if f.quic_initial_only { "false".to_string() } else { super::nets_condition(&super::google_nets()) };
         // К Google — весь QUIC; к остальным — только клиентские Initial (длинный заголовок,
         // не меньше 1200 байт): по ним движок узнаёт имя сайта, остальной UDP 443 сюда не попадает.
         parts.push(format!(
@@ -87,76 +86,39 @@ pub fn filter_string(f: &Filter) -> String {
     }
     let skip: String = f.exclude_ifs.iter().map(|i| format!(" and ifIdx != {i}")).collect();
     let out = format!("outbound and !loopback and !impostor{skip} and ({})", parts.join(" or "));
-    if !f.syn_ack {
+    if !f.syn_ack && !f.replies {
         return out;
     }
     let ports = if f.tcp_ports.is_empty() { vec![443] } else { f.tcp_ports.clone() };
     let src = ports.iter().map(|p| format!("tcp.SrcPort == {p}")).collect::<Vec<_>>().join(" or ");
-    format!("({out}) or (inbound and !loopback{skip} and tcp.Syn and tcp.Ack and ({src}))")
-}
-
-/// Результат PowerShell живёт 30 с: запрос медленный, а VPN включают и выключают нечасто.
-fn cached<T: Clone>(slot: &Mutex<Option<(Instant, T)>>, load: impl FnOnce() -> T) -> T {
-    let mut s = slot.lock().unwrap();
-    if let Some((at, v)) = s.as_ref() {
-        if at.elapsed() < Duration::from_secs(30) {
-            return v.clone();
-        }
+    // Ответы сервера: SYN-ACK, обрыв (RST) и начало ServerHello. Остальной входящий трафик не трогаем.
+    let mut want = vec!["(tcp.Syn and tcp.Ack)"];
+    if f.replies {
+        want.push("tcp.Rst");
+        want.push("(tcp.PayloadLength > 5 and tcp.Payload[0] == 22 and tcp.Payload[1] == 3 and tcp.Payload[5] == 2)");
     }
-    let v = load();
-    *s = Some((Instant::now(), v.clone()));
-    v
+    format!("({out}) or (inbound and !loopback{skip} and tcp and ({src}) and ({}))", want.join(" or "))
 }
 
 /// VPN-туннели (sing-tun, Wintun, WireGuard, TAP, Radmin…): их трафик обход ломает,
 /// а за пределы ПК он всё равно уходит зашифрованным. Возвращает (индекс, описание).
 pub fn tunnel_interfaces() -> Vec<(u32, String)> {
-    static CACHE: Mutex<Option<(Instant, Vec<(u32, String)>)>> = Mutex::new(None);
-    cached(&CACHE, load_tunnel_interfaces)
-}
-
-fn load_tunnel_interfaces() -> Vec<(u32, String)> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "Get-NetAdapter -IncludeHidden | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { ($_.ifIndex, $_.InterfaceDescription) -join [char]9 }",
-        ])
-        .creation_flags(0x0800_0000)
-        .output();
-    let Ok(out) = out else { return vec![] };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| {
-            let (idx, desc) = l.trim().split_once('\t')?;
-            if !is_tunnel(desc) {
-                return None;
+    let mut out = Vec::new();
+    for a in netinfo::adapters().into_iter().filter(|a| is_tunnel(&a.description)) {
+        // Обычно номер у IPv4 и IPv6 один, но если протокол на адаптере выключен, его номер — 0.
+        for i in [a.index, a.index_v6] {
+            if i != 0 && !out.iter().any(|(x, _)| *x == i) {
+                out.push((i, a.description.clone()));
             }
-            Some((idx.parse().ok()?, desc.to_string()))
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// IPv4-адрес физического адаптера с маршрутом по умолчанию (не VPN).
 /// Запросы, привязанные к нему, идут напрямую к провайдеру — мимо любого туннеля.
 pub fn direct_source_ip() -> Option<String> {
-    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
-    cached(&CACHE, load_direct_source_ip)
-}
-
-fn load_direct_source_ip() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let script = "Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | ForEach-Object { $a = Get-NetAdapter -InterfaceIndex $_.ifIndex -ErrorAction SilentlyContinue; $ip = (Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress; if ($a -and $ip -and $a.Status -eq 'Up') { ($ip, $a.InterfaceDescription) -join [char]9 } }";
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
-        let (ip, desc) = l.trim().split_once('\t')?;
-        (!is_tunnel(desc)).then(|| ip.to_string())
-    })
+    netinfo::pick_direct(&netinfo::adapters(), &netinfo::default_routes(), is_tunnel).map(|ip| ip.to_string())
 }
 
 pub fn is_tunnel(desc: &str) -> bool {
@@ -329,6 +291,8 @@ mod tests {
             game_nets: vec![crate::platform::parse_cidr("128.116.0.0/17").unwrap(), crate::platform::parse_cidr("2620:2b:e000::/40").unwrap()],
             exclude_ifs: vec![17],
             syn_ack: true,
+            replies: true,
+            quic_initial_only: false,
         };
         let s = CString::new(filter_string(&f)).unwrap();
         let (mut err, mut pos) = (std::ptr::null(), 0u32);
