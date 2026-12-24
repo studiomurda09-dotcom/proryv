@@ -1,6 +1,9 @@
 // Сгенерировано dump_builtin.rs — не редактировать вручную.
 window.MOCK_DATA = {
   "defaults": {
+    "live": false, "live_strategies": [], "site_strategy": [["rutracker.org", "alt11"]], "quic_fake": false, "ignore_conflicts": false,
+    "route": false, "route_proxy": "", "route_domains": ["instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net"],
+    "phone": false, "phone_port": 8118, "ui_scale": 100,
     "accent": "#7cc4e4",
     "animations": true,
     "auto_heal": true,

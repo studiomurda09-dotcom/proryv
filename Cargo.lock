@@ -3021,21 +3021,24 @@ dependencies = [
 
 [[package]]
 name = "proryv"
-version = "0.4.7"
+version = "0.5.0"
 dependencies = [
  "proryv-core",
  "proryv-tg",
+ "qrcode",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",
+ "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "proryv-core"
-version = "0.4.7"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3051,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "proryv-tg"
-version = "0.4.7"
+version = "0.5.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -3064,6 +3067,12 @@ dependencies = [
  "tokio-rustls",
  "webpki-roots 0.26.11",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-xml"
@@ -4178,6 +4187,22 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "url",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
  "zbus 5.19.0",
 ]
 

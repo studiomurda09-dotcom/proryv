@@ -115,6 +115,13 @@
         <div class="demo-banner hidden" id="upd-banner"><span data-icon="download"></span>
           <span class="grow" id="upd-banner-text"></span>
           <button class="btn accent" id="upd-install">Обновить</button></div>
+        <div class="demo-banner hidden" id="rival-banner"><span data-icon="alert"></span>
+          <span class="grow" id="rival-text"></span>
+          <button class="btn accent" id="rival-fix">Решить</button></div>
+        <div class="demo-banner hidden" id="check-banner"><span data-icon="alert"></span>
+          <span class="grow" id="check-text"></span>
+          <button class="btn" id="check-hide">Не сейчас</button>
+          <button class="btn accent" id="check-tune">Подобрать</button></div>
         <div class="demo-banner err hidden" id="driver-banner"><span data-icon="alert"></span>
           Не найдены файлы WinDivert (WinDivert.dll и WinDivert64.sys) рядом с программой.</div>
         <div class="hero card">
@@ -137,7 +144,7 @@
             <input id="fix-host" placeholder="Например: rutracker.org" spellcheck="false" />
             <button class="btn accent" id="fix-run">Починить</button>
           </div>
-          <small>Proryv добавит сайт в «Свои домены» и подберёт обход, который откроет его вместе с остальными вашими сайтами.</small>
+          <small>Proryv добавит сайт в «Свои домены» и подберёт обход отдельно для него — остальные сайты это не заденет.</small>
         </div>
         <h2>Провайдер</h2>
         <div class="card row" data-keywords="провайдер isp asn">
@@ -198,6 +205,7 @@
         <div class="cards hidden" id="at-results"></div>
         <div class="card at-summary hidden" id="at-summary"></div>
         <div class="cards">
+          <div class="card row" data-keywords="живой обход бета сам собирает учится провайдер"><div><b>Живой обход</b> <span class="tag">Бета</span><small>Proryv смотрит, что отвечают сайты, и сам переходит на приём, который проходит. Если готовые стратегии не помогли, автоподбор соберёт новую под вашего провайдера. Сайты, закрытые по IP, так не открыть.</small><small class="mono hidden" id="live-stats"></small></div><label class="toggle"><input type="checkbox" data-setting="live"><i></i></label></div>
           <div class="card row" data-keywords="сторож самолечение проверка"><div><b>Самолечение и сторож</b><small>Proryv следит за соединениями и раз в 5 минут сам проверяет сайты включённых пресетов. Если сайт перестал открываться — переподберёт стратегию (не чаще раза в 15 минут) и пришлёт уведомление.</small></div><label class="toggle"><input type="checkbox" data-setting="auto_heal"><i></i></label></div>
           <div class="card row"><div><b>Случайные фейки</b><small>Каждый фейк со случайным именем сайта и разрезом — DPI не сможет поймать их по шаблону.</small></div><label class="toggle"><input type="checkbox" data-setting="random_fakes"><i></i></label></div>
         </div>
@@ -219,6 +227,7 @@
             <small>Работают, когда включён пресет «Свои домены». Автоподбор ищет один обход, который открывает их все.</small>
             <textarea data-setting-list="custom_domains" rows="10" placeholder="example.com&#10;rutracker.org"></textarea>
           </div>
+          <div class="cards" id="site-strats"></div>
         </div>
         <div class="list-pane hidden" data-list="exclude">
           <div class="card" data-keywords="исключения банки не трогать">
@@ -292,11 +301,14 @@
             <select data-setting="backdrop"><option value="mica">Mica</option><option value="acrylic">Acrylic</option><option value="none">Нет</option></select></div>
           <div class="card row"><div><b>Акцентный цвет</b><small>Цвет переключателей, кнопок и индикаторов.</small></div><div class="swatches" data-accent-picker></div></div>
           <div class="card row"><div><b>Анимации</b><small>Отключите для слабых ПК.</small></div><label class="toggle"><input type="checkbox" data-setting="animations"><i></i></label></div>
+          <div class="card row" data-keywords="масштаб размер шрифт крупнее"><div><b>Масштаб</b><small>Размер текста и кнопок.</small></div>
+            <select data-setting="ui_scale" data-num><option value="90">90%</option><option value="100">100%</option><option value="110">110%</option><option value="125">125%</option><option value="150">150%</option></select></div>
           <div class="card row"><div><b>Язык</b><small>Язык интерфейса и уведомлений.</small></div>
             <select data-setting="language"><option value="system">Как в системе</option><option value="ru">Русский</option><option value="en">English</option></select></div>
         </div>
         <h1>Запуск</h1>
         <div class="cards">
+          <div class="card row" data-keywords="конфликт zapret goodbyedpi winws другой обход"><div><b>Включаться рядом с другим обходом</b><small>Обычно Proryv не включается, пока работает zapret, GoodbyeDPI или похожая программа: вдвоём они ломают сайты.</small></div><label class="toggle"><input type="checkbox" data-setting="ignore_conflicts"><i></i></label></div>
           <div class="card row" data-keywords="автозапуск автозагрузка виндовс"><div><b>Запускать вместе с Windows</b><small>Через Планировщик задач — без окна «Разрешить изменения» при входе.</small></div><label class="toggle"><input type="checkbox" data-setting="autostart"><i></i></label></div>
           <div class="card row"><div><b>Запускать свёрнутым в трей</b><small>При автозапуске окно не открывается, Proryv сидит в трее.</small></div><label class="toggle"><input type="checkbox" data-setting="start_minimized"><i></i></label></div>
           <div class="card row"><div><b>Включать обход при запуске</b></div><label class="toggle"><input type="checkbox" data-setting="enable_on_launch"><i></i></label></div>
@@ -305,6 +317,33 @@
         <h1>Сеть</h1>
         <div class="cards">
           <div class="card row" data-keywords="ютуб квик udp"><div><b>Блокировать QUIC к YouTube</b><small>Только UDP 443 к серверам Google/YouTube — браузер пойдёт по TCP, где работает обход. VPN и игры, которым нужен UDP 443, не затрагиваются.</small></div><label class="toggle"><input type="checkbox" data-setting="block_quic"><i></i></label></div>
+          <div class="card row" data-keywords="quic фейки http3 эксперимент"><div><b>QUIC с фейками вместо блокировки</b> <span class="tag">Экспериментально</span><small>YouTube остаётся на быстром QUIC, а перед ним уходят фейки. Помогает не у всех: если видео перестало грузиться, выключите.</small></div><label class="toggle"><input type="checkbox" data-setting="quic_fake"><i></i></label></div>
+          <div class="card tg-card" data-keywords="запасной маршрут instagram инстаграм facebook прокси vpn ip блокировка pac">
+            <div class="row">
+              <div class="p-icon" data-icon="layers"></div>
+              <div class="grow"><b>Запасной маршрут</b><small>Instagram и Facebook закрыты по IP, обход DPI их не откроет. Если у вас есть свой VPN или прокси, через него пойдут только сайты из списка, а остальное останется напрямую. Своих серверов у Proryv нет.</small></div>
+              <label class="toggle"><input type="checkbox" data-setting="route"><i></i></label>
+            </div>
+            <div class="tg-body" id="route-body">
+              <div class="row gap"><input data-setting="route_proxy" id="route-proxy" placeholder="socks5://127.0.0.1:10808" spellcheck="false" />
+                <button class="btn" id="route-find">Найти на этом ПК</button>
+                <button class="btn" id="route-test">Проверить</button></div>
+              <div class="mono" id="route-status"></div>
+              <textarea data-setting-list="route_domains" rows="4" spellcheck="false" placeholder="instagram.com"></textarea>
+              <small>Работает в браузерах и программах, которые берут прокси из настроек Windows. При выключении и выходе настройка Windows возвращается.</small>
+            </div>
+          </div>
+          <div class="card tg-card" data-keywords="телефон айфон android раздать wi-fi qr прокси">
+            <div class="row">
+              <div class="p-icon" data-icon="send"></div>
+              <div class="grow"><b>Доступ с телефона</b><small>Телефон в той же сети Wi-Fi открывает сайты через обход на этом ПК. Подключиться могут только устройства из вашей сети. Для этого Proryv добавит правило в брандмауэр Windows и уберёт его при выключении.</small></div>
+              <label class="toggle"><input type="checkbox" data-setting="phone"><i></i></label>
+            </div>
+            <div class="tg-body" id="phone-body">
+              <div class="row gap phone-row"><div class="qr" id="phone-qr"></div>
+                <div class="grow"><small>Наведите камеру телефона — откроется страница с настройкой для iPhone и Android.</small><div class="mono" id="phone-status"></div></div></div>
+            </div>
+          </div>
         </div>
         <h1>Прочее</h1>
         <div class="cards">
@@ -409,6 +448,14 @@
         <button class="btn" id="modal-cancel">Закрыть</button>
         <button class="btn accent" id="modal-ok"></button>
       </div>
+    </div>
+  </div>
+
+  <div class="modal hidden" id="ask">
+    <div class="modal-box card ask-box">
+      <h1 id="ask-title"></h1>
+      <p class="sub" id="ask-sub"></p>
+      <div class="row gap modal-actions" id="ask-actions"></div>
     </div>
   </div>
 

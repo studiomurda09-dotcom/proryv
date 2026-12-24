@@ -17,6 +17,8 @@ pub mod packet;
 pub mod platform;
 pub mod presets;
 pub mod quic;
+pub mod route;
+pub mod share;
 pub mod strategy;
 pub mod tls;
 pub mod zapret;

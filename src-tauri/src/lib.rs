@@ -1,5 +1,7 @@
 //! Оболочка Tauri: окно, трей, автозапуск, команды для интерфейса.
 
+mod access;
+mod guard;
 mod heal;
 
 use std::{
@@ -16,7 +18,8 @@ use proryv_core::{
     base,
     config::Settings,
     engine::{Engine, EngineState, RunConfig, Status, Trace},
-    platform::{self, KNOWN_CONFLICTS},
+    live::Learned,
+    platform::{self, procs},
     presets::{self, Preset},
     strategy::{self, Plan, Strategy},
     tls,
@@ -26,13 +29,19 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     window::{Effect, EffectsBuilder},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry,
 };
 
 struct AppState {
     engine: Mutex<Engine>,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
+    /// Папка для того, что ведёт сама программа: память сайтов, история, журнал падений.
+    data_dir: PathBuf,
+    /// Маршрут и доступ с телефона.
+    access: Mutex<access::Access>,
+    /// Чему «Живой обход» научился в каждой сети и какая сеть сейчас.
+    learned: Mutex<(String, HashMap<String, Vec<Learned>>)>,
     autotune_running: AtomicBool,
     /// Обход включён человеком (а не выключен им): если движок упал, сторож включит его снова.
     want_on: AtomicBool,
@@ -132,11 +141,7 @@ fn telegram_exe() -> Option<PathBuf> {
 }
 
 fn telegram_running() -> bool {
-    hidden_cmd("tasklist")
-        .args(["/FI", "IMAGENAME eq Telegram.exe", "/NH"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("telegram.exe"))
-        .unwrap_or(false)
+    procs::process_names().iter().any(|n| n == "telegram.exe")
 }
 
 /// Добавить прокси в Telegram Desktop. Ссылку передаём прямо в Telegram.exe
@@ -196,6 +201,8 @@ struct Bootstrap {
 struct Conflict {
     process: String,
     name: String,
+    /// Другой обход DPI (а не VPN): с ним Proryv не включаем без согласия.
+    rival: bool,
 }
 
 // ---------------------------------------------------------------- язык и уведомления
@@ -263,9 +270,30 @@ fn start_engine_notify(app: &AppHandle) -> Status {
 
 // ---------------------------------------------------------------- движок
 
+/// Работающие рядом другие обходы, если человек не разрешил включаться вместе с ними.
+fn blocking_rivals(state: &AppState) -> Vec<String> {
+    if state.settings.lk().ignore_conflicts {
+        return vec![];
+    }
+    let mut names: Vec<String> = procs::rivals().into_iter().map(|c| c.name).collect();
+    names.dedup();
+    names
+}
+
 fn start_engine(state: &AppState) -> Status {
     state.want_on.store(true, Ordering::SeqCst);
+    // Два обхода сразу портят пакеты друг другу: сайты не открываются ни с одним.
+    let rivals = if is_running(state) { vec![] } else { blocking_rivals(state) };
     let mut engine = state.engine.lk();
+    if !rivals.is_empty() {
+        let names = rivals.join(", ");
+        engine.fail(if is_en(state) {
+            format!("{names} is already running. Two bypass tools at once break each other — stop it, and Proryv will turn on by itself.")
+        } else {
+            format!("Уже работает {names}. Два обхода сразу ломают друг друга — остановите его, и Proryv включится сам.")
+        });
+        return engine.status();
+    }
     let settings = state.settings.lk();
     engine.trace = settings.dev_mode.then(|| state.trace.clone());
     let cfg = RunConfig::from_settings(&settings);
@@ -279,6 +307,7 @@ fn start_engine(state: &AppState) -> Status {
 
 fn stop_engine(state: &AppState) -> Status {
     state.want_on.store(false, Ordering::SeqCst);
+    heal::save_learned(state);
     let mut engine = state.engine.lk();
     engine.stop();
     engine.status()
@@ -302,9 +331,9 @@ fn get_bootstrap(state: State<AppState>) -> Bootstrap {
 
 #[tauri::command(async)]
 fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<(), String> {
-    let (old_autostart, old_secret, same_bypass, known_good, old_override) = {
+    let (old_autostart, old_secret, known_good, live, old_override) = {
         let s = state.settings.lk();
-        (s.autostart, s.telegram_secret.clone(), s.same_bypass(&settings), s.known_good.clone(), s.strategy_override.clone())
+        (s.autostart, s.telegram_secret.clone(), s.known_good.clone(), s.live_strategies.clone(), s.strategy_override.clone())
     };
     // Секрет Telegram создаётся на стороне приложения — интерфейс мог прислать старый пустой.
     if settings.telegram_secret.len() != 32 {
@@ -312,6 +341,11 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<(), S
     }
     // Рабочие стратегии по сетям ведёт самолечение — у интерфейса может быть старый список.
     settings.known_good = known_good;
+    settings.live_strategies = live;
+    // Сайт убрали из «Своих доменов» — отдельная стратегия ему больше не нужна.
+    let sites = proryv_core::engine::parse_list(&settings.custom_domains).0;
+    settings.site_strategy.retain(|(site, _)| sites.contains(site));
+    let same_bypass = state.settings.lk().same_bypass(&settings);
     // Стратегию выбрали вручную — это и есть рабочая для текущей сети (иначе при смене сети
     // или перезапуске память сетей вернула бы старую). Вернули «Авто» — забываем.
     let net = heal::net_key();
@@ -329,7 +363,14 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<(), S
     settings.save(&state.settings_path).map_err(|e| e.to_string())?;
     let autostart = settings.autostart;
     base::set_custom(&settings.custom_strategies);
-    *state.settings.lk() = settings;
+    base::set_live(&settings.live_strategies);
+    let (route_changed, phone_changed) = {
+        let mut s = state.settings.lk();
+        let r = (s.route, &s.route_proxy, &s.route_domains) != (settings.route, &settings.route_proxy, &settings.route_domains);
+        let p = (s.phone, s.phone_port) != (settings.phone, settings.phone_port);
+        *s = settings;
+        (r, p)
+    };
     if autostart != old_autostart {
         set_autostart(autostart)?;
     }
@@ -339,6 +380,12 @@ fn save_settings(state: State<AppState>, mut settings: Settings) -> Result<(), S
         start_engine(&state);
     }
     sync_tg(&state);
+    if route_changed {
+        access::sync_route(&state);
+    }
+    if phone_changed {
+        access::sync_phone(&state);
+    }
     Ok(())
 }
 
@@ -375,38 +422,32 @@ fn preview_plan(host: String, strategy_id: String) -> Result<Plan, String> {
 /// Ищем запущенные программы, которые будут мешать (другие обходы и VPN).
 #[tauri::command(async)]
 fn check_conflicts() -> Vec<Conflict> {
-    let mut cmd = std::process::Command::new("tasklist");
-    cmd.args(["/FO", "CSV", "/NH"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let Ok(out) = cmd.output() else { return vec![] };
-    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-    let mut found: Vec<Conflict> = KNOWN_CONFLICTS
-        .iter()
-        .filter(|(exe, _)| text.contains(&format!("\"{exe}\"")))
-        .map(|(exe, name)| Conflict { process: exe.to_string(), name: name.to_string() })
-        .collect();
-    for (svc, name) in platform::CONFLICT_SERVICES {
-        if service_running(svc) && !found.iter().any(|c| c.name == *name) {
-            found.push(Conflict { process: svc.to_string(), name: name.to_string() });
-        }
-    }
-    found
+    procs::conflicts().into_iter().map(|c| Conflict { rival: c.rival(), process: c.process, name: c.name }).collect()
 }
 
-/// `sc query <name>` → служба установлена и запущена.
-fn service_running(name: &str) -> bool {
-    let mut cmd = std::process::Command::new("sc");
-    cmd.args(["query", name]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+/// Остановить другие обходы. Вызывается только кнопкой в окне, где сказано, что именно остановим.
+/// Список берём сами, а не из интерфейса. Файлы программ не трогаем: службу можно включить снова.
+#[tauri::command(async)]
+fn stop_rivals() -> Result<(), String> {
+    for c in procs::rivals() {
+        if c.service {
+            // Иначе служба вернётся после перезагрузки.
+            let _ = hidden_cmd("sc").args(["config", &c.process, "start=", "demand"]).output();
+            let _ = hidden_cmd("sc").args(["stop", &c.process]).output();
+        }
     }
-    cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING")).unwrap_or(false)
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    for c in procs::rivals().iter().filter(|c| !c.service) {
+        let _ = hidden_cmd("taskkill").args(["/F", "/IM", &c.process]).output();
+    }
+    for _ in 0..10 {
+        if procs::rivals().is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let left: Vec<String> = procs::rivals().into_iter().map(|c| c.name).collect();
+    Err(format!("Не удалось остановить: {}. Закройте программу вручную.", left.join(", ")))
 }
 
 #[tauri::command(async)]
@@ -457,9 +498,14 @@ fn is_elevated() -> bool {
 #[tauri::command]
 fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // Новая копия дождётся, пока закроется эта: вторую сразу закрыла бы защита от двух копий.
     let status = hidden_cmd("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command"])
-        .arg(format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display().to_string().replace('\'', "''")))
+        .arg(format!(
+            "Start-Process -FilePath '{}' -ArgumentList '--wait-pid','{}' -Verb RunAs",
+            exe.display().to_string().replace('\'', "''"),
+            std::process::id()
+        ))
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
@@ -568,6 +614,12 @@ fn set_backdrop(window: tauri::WebviewWindow, backdrop: String) {
     apply_backdrop(&window, &backdrop);
 }
 
+/// Масштаб интерфейса, %.
+#[tauri::command]
+fn set_scale(window: tauri::WebviewWindow, scale: u16) {
+    let _ = window.set_zoom(f64::from(scale.clamp(80, 150)) / 100.0);
+}
+
 // ---------------------------------------------------------------- режим разработчика
 
 #[tauri::command]
@@ -591,9 +643,7 @@ fn dev_log(state: State<AppState>, since: u64) -> (u64, Vec<String>) {
 #[tauri::command(async)]
 fn dev_check(state: State<AppState>, preset: String, strategy: Strategy) -> Result<(usize, usize), String> {
     base::check_strategy(&strategy)?;
-    if state.autotune_running.swap(true, Ordering::SeqCst) {
-        return Err("Подбор уже идёт".into());
-    }
+    let _busy = heal::Busy::take(&state)?;
     let settings = state.settings.lk().clone();
     let mut custom = settings.custom_strategies.clone();
     custom.retain(|c| c.strategy.id != strategy.id);
@@ -606,7 +656,6 @@ fn dev_check(state: State<AppState>, preset: String, strategy: Strategy) -> Resu
     if was_running {
         start_engine(&state);
     }
-    state.autotune_running.store(false, Ordering::SeqCst);
     res
 }
 
@@ -644,8 +693,8 @@ struct HealthItem {
     manual: bool,
     opened: usize,
     total: usize,
-    /// Что не открылось: хост и код ошибки curl.
-    failed: Vec<(String, i32)>,
+    /// Что не открылось: сайт, код ошибки curl и причина ("ip" | "dns" | "dpi" | "other").
+    failed: Vec<(String, i32, String)>,
     /// Только YouTube: видео грузится заметно медленнее канала.
     slow: bool,
     /// "ok" | "slow" | "partial" | "fail" | "none"
@@ -684,7 +733,7 @@ fn check_health(state: &AppState, iface: Option<&str>, own_domains: bool) -> Hea
                     let urls = if p == "universal" && !own_domains { vec![] } else { autotune::urls_for(p, settings) };
                     let u: Vec<&str> = urls.iter().map(String::as_str).collect();
                     let (opened, _, checks) = if u.is_empty() { (0, 0, vec![]) } else { autotune::check_all(&u, iface) };
-                    let failed = checks.iter().filter(|c| !c.ok).map(|c| (c.url.split('/').nth(2).unwrap_or("").to_string(), c.curl_error)).collect();
+                    let failed = checks.iter().filter(|c| !c.ok).map(|c| (c.url.split('/').nth(2).unwrap_or("").to_string(), c.curl_error, c.reason.clone())).collect();
                     HealthItem { preset: p.clone(), title: preset_title(p, en), strategy, manual: chosen.is_some(), opened, total: u.len(), failed, slow: false, verdict: "none" }
                 })
             })
@@ -703,7 +752,7 @@ fn check_health(state: &AppState, iface: Option<&str>, own_domains: bool) -> Hea
         i.slow = i.preset == "youtube" && yt_speed.is_some_and(|(v, rf)| autotune::is_slow(v, rf));
         i.verdict = autotune::health_verdict(i.opened, i.total, i.slow);
     }
-    Health { running, elevated: is_elevated(), conflicts: check_conflicts().into_iter().map(|c| c.name).collect(), items, yt_speed }
+    Health { running, elevated: is_elevated(), conflicts: check_conflicts().into_iter().filter(|c| c.rival).map(|c| c.name).collect(), items, yt_speed }
 }
 
 /// Итог простыми словами — первые строки отчёта.
@@ -720,7 +769,13 @@ fn health_summary(h: &Health, en: bool) -> Vec<String> {
         out.push(format!("✗ {}: {}", tr("Мешают другие программы обхода", "Other bypass tools interfere"), h.conflicts.join(", ")));
     }
     for i in &h.items {
+        // Закрытое по IP обходом DPI не открыть — это не поломка стратегии.
+        let by_ip = !i.failed.is_empty() && i.failed.iter().all(|(_, _, r)| r == "ip");
         let line = match i.verdict {
+            "fail" | "partial" if by_ip => format!(
+                "~ {}: {} {}/{} — {}", i.title, tr("открылось", "opened"), i.opened, i.total,
+                tr("остальное закрыто по IP, нужен запасной маршрут или VPN", "the rest is blocked by IP, needs the fallback route or a VPN")
+            ),
             "fail" => format!("✗ {}: {}", i.title, tr("не открывается", "does not open")),
             "partial" => format!("~ {}: {} {}/{}", i.title, tr("открывается частично", "partly opens"), i.opened, i.total),
             "slow" => format!("~ {}: {}", i.title, tr("видео тормозит", "video is slow")),
@@ -768,6 +823,13 @@ fn diag_report(state: State<AppState>) -> String {
         format!("{} {} · {} {}", tr("QUIC отброшено:", "QUIC dropped:"), status.stats.quic_blocked, tr("спасено запасной стратегией:", "rescued by fallback:"), status.stats.rescued),
         format!("{}: {} · QUIC: {} · Game Filter: {}", tr("Свои домены", "Custom domains"), settings.custom_domains.len(), settings.block_quic, settings.game_filter),
     ];
+    let on = |v: bool| if v { tr("да", "yes") } else { tr("нет", "no") };
+    r.push(format!(
+        "{}: {} · {}: {} · {}: {} · {}: {}", tr("Живой обход", "Live bypass"), on(settings.live), tr("выучил сайтов", "sites learned"), status.stats.learned,
+        tr("отбито поддельных обрывов", "fake resets dropped"), status.stats.fake_resets, tr("запасной маршрут", "fallback route"), on(settings.route)
+    ));
+    let (unclean, last) = guard::last_crash();
+    r.push(format!("{}: {}{}", tr("Прошлый запуск закрылся аварийно", "Previous run ended abnormally"), on(unclean), last.map(|l| format!(" · {l}")).unwrap_or_default()));
     let conflicts = check_conflicts();
     r.push(format!("{}: {}", tr("Конфликты", "Conflicts"), if conflicts.is_empty() { tr("нет", "none").into() } else { conflicts.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ") }));
     r.push(format!("{}: {}", tr("VPN-туннелей", "VPN tunnels"), tunnel_interfaces().len()));
@@ -783,7 +845,7 @@ fn diag_report(state: State<AppState>) -> String {
         let check = if i.total == 0 {
             String::new()
         } else {
-            let fails: Vec<String> = i.failed.iter().map(|(host, e)| format!("{host} (curl {e})")).collect();
+            let fails: Vec<String> = i.failed.iter().map(|(host, e, r)| format!("{host} ({}, curl {e})", r.to_uppercase())).collect();
             format!(" · {} {}/{}{}", tr("открылось", "opened"), i.opened, i.total, if fails.is_empty() { String::new() } else { format!(" · {}: {}", tr("не открылись", "failed"), fails.join(", ")) })
         };
         r.push(format!("[{}] {}{}{check}", i.preset, i.strategy, if i.manual { "" } else { tr(" (авто)", " (auto)") }));
@@ -912,13 +974,41 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     // Установщик заменит WinDivert64.sys — сначала отпускаем драйвер.
-    stop_engine(&app.state::<AppState>());
+    let was_running = is_running(&app.state::<AppState>());
+    shutdown(&app);
     let _ = hidden_cmd("sc").args(["stop", "WinDivert"]).status();
-    update.install(bytes).map_err(|e| e.to_string())?;
+    if let Err(e) = update.install(bytes) {
+        // Не поставилось — работаем дальше как раньше.
+        guard::session_begin();
+        let state = app.state::<AppState>();
+        access::sync_route(&state);
+        access::sync_phone(&state);
+        if was_running {
+            start_engine(&state);
+        }
+        return Err(e.to_string());
+    }
     app.restart();
 }
 
+/// Перед выходом: остановить обход, вернуть настройки Windows и отметить, что закрылись сами.
+fn shutdown(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    stop_engine(&state);
+    access::shutdown(&state);
+    guard::session_end();
+}
+
 // ---------------------------------------------------------------- трей
+
+/// Пункты меню, текст которых меняется.
+struct TrayMenu {
+    status: MenuItem<Wry>,
+    show: MenuItem<Wry>,
+    toggle: MenuItem<Wry>,
+    fix: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
+}
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -929,12 +1019,11 @@ fn show_main(app: &AppHandle) {
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let en = is_en(&app.state::<AppState>());
-    let tr = |ru: &'static str, en_s: &'static str| if en { en_s } else { ru };
-    let show = MenuItem::with_id(app, "show", tr("Открыть Proryv", "Open Proryv"), true, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "toggle", tr("Включить / выключить обход", "Turn bypass on / off"), true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", tr("Выход", "Quit"), true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &toggle, &quit])?;
+    let item = |id: &str, on: bool| MenuItem::with_id(app, id, "", on, None::<&str>);
+    let m = TrayMenu { status: item("status", false)?, show: item("show", true)?, toggle: item("toggle", true)?, fix: item("fix", true)?, quit: item("quit", true)? };
+    let menu = Menu::with_items(app, &[&m.status, &m.show, &m.toggle, &m.fix, &m.quit])?;
+    app.manage(m);
+    update_tray(app.handle(), EngineState::Stopped);
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().cloned().expect("icon"))
         .tooltip("Proryv")
@@ -942,15 +1031,20 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
+            // Не в главном потоке: драйвер иногда включается несколько секунд, и окно бы замерло.
             "toggle" => {
-                let state = app.state::<AppState>();
-                let st = if is_running(&state) { stop_engine(&state) } else { start_engine_notify(app) };
-                let _ = app.emit("status", st);
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let state = app.state::<AppState>();
+                    let st = if is_running(&state) { stop_engine(&state) } else { start_engine_notify(&app) };
+                    let _ = app.emit("status", st);
+                });
             }
-            "quit" => {
-                stop_engine(&app.state::<AppState>());
-                app.exit(0);
+            "fix" => {
+                let app = app.clone();
+                std::thread::spawn(move || heal::fix_now(&app));
             }
+            "quit" => app.exit(0),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -989,27 +1083,41 @@ fn tray_icon(base: &tauri::image::Image<'_>, state: EngineState) -> tauri::image
     tauri::image::Image::new_owned(rgba, w, h)
 }
 
+fn update_tray(app: &AppHandle, st: EngineState) {
+    let en = is_en(&app.state::<AppState>());
+    let tip = match (st, en) {
+        (EngineState::Running, false) => "Proryv — обход включён",
+        (EngineState::Running, true) => "Proryv — bypass on",
+        (EngineState::Error, false) => "Proryv — ошибка",
+        (EngineState::Error, true) => "Proryv — error",
+        (_, false) => "Proryv — выключен",
+        (_, true) => "Proryv — off",
+    };
+    let m = app.state::<TrayMenu>();
+    let tr = |ru: &'static str, en_s: &'static str| if en { en_s } else { ru };
+    let _ = m.status.set_text(tip);
+    let _ = m.show.set_text(tr("Открыть Proryv", "Open Proryv"));
+    let _ = m.toggle.set_text(if st == EngineState::Running { tr("Выключить обход", "Turn bypass off") } else { tr("Включить обход", "Turn bypass on") });
+    let _ = m.fix.set_text(tr("Починить: проверить и подобрать заново", "Fix: check and re-tune"));
+    let _ = m.quit.set_text(tr("Выход", "Quit"));
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
 fn spawn_tray_watch(app: AppHandle) {
     std::thread::spawn(move || {
         let Some(base) = app.default_window_icon().cloned() else { return };
         let mut last = None;
         loop {
-            let st = app.state::<AppState>().engine.lk().status().state;
-            if last != Some(st) {
+            let state = app.state::<AppState>();
+            let now = (state.engine.lk().status().state, is_en(&state));
+            if last != Some(now) {
                 if let Some(tray) = app.tray_by_id("main") {
-                    let en = is_en(&app.state::<AppState>());
-                    let tip = match (st, en) {
-                        (EngineState::Running, false) => "Proryv — обход включён",
-                        (EngineState::Running, true) => "Proryv — bypass on",
-                        (EngineState::Error, false) => "Proryv — ошибка",
-                        (EngineState::Error, true) => "Proryv — error",
-                        (_, false) => "Proryv — выключен",
-                        (_, true) => "Proryv — off",
-                    };
-                    let _ = tray.set_icon(Some(tray_icon(&base, st)));
-                    let _ = tray.set_tooltip(Some(tip));
+                    let _ = tray.set_icon(Some(tray_icon(&base, now.0)));
                 }
-                last = Some(st);
+                update_tray(&app, now.0);
+                last = Some(now);
             }
             std::thread::sleep(std::time::Duration::from_millis(1500));
         }
@@ -1035,12 +1143,27 @@ fn settings_location(app_dir: &std::path::Path) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let autostarted = std::env::args().any(|a| a == "--autostart");
-    tauri::Builder::default()
+    let args: Vec<String> = std::env::args().collect();
+    let autostarted = args.iter().any(|a| a == "--autostart");
+    guard::wait_for_previous(&args);
+    // Папка та же, что у Tauri: журнал нужен раньше, чем Tauri запустится.
+    if let Some(dir) = std::env::var_os("APPDATA") {
+        guard::install(PathBuf::from(dir).join("dev.proryv.app"));
+    }
+    let app = tauri::Builder::default()
+        // Первым: вторая копия должна закрыться, ничего не успев сделать. Раньше две копии
+        // включали два обхода сразу, и сайты переставали открываться.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|a| a == "--autostart") {
+                show_main(app);
+            }
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
-            let settings_path = settings_location(&app.path().app_config_dir()?);
+            guard::session_begin();
+            let data_dir = app.path().app_config_dir()?;
+            let settings_path = settings_location(&data_dir);
             let settings = Settings::load(&settings_path);
             if let Some(window) = app.get_webview_window("main") {
                 apply_backdrop(&window, &settings.backdrop);
@@ -1054,26 +1177,39 @@ pub fn run() {
                 std::thread::spawn(|| drop(set_autostart(true)));
             }
             base::set_custom(&settings.custom_strategies);
+            base::set_live(&settings.live_strategies);
+            let (heal_log, learned) = (heal::load_history(&data_dir), heal::load_learned(&data_dir));
             app.manage(AppState {
                 engine: Mutex::new(Engine::default()),
                 settings: Mutex::new(settings),
                 settings_path,
+                data_dir: data_dir.clone(),
+                access: Mutex::default(),
+                learned: Mutex::new((String::new(), learned)),
                 autotune_running: AtomicBool::new(false),
                 want_on: AtomicBool::new(false),
                 tg: Mutex::new(None),
                 tg_error: Mutex::new(None),
                 trace: Trace::default(),
-                heal_log: Mutex::new(VecDeque::new()),
+                heal_log: Mutex::new(heal_log),
                 watch: Mutex::new(HashMap::new()),
             });
-            sync_tg(&app.state::<AppState>());
-            spawn_base_loader(app.handle().clone(), app.path().app_config_dir()?.join("base.json"));
+            spawn_base_loader(app.handle().clone(), data_dir.join("base.json"));
             build_tray(app)?;
-            if enable_now {
-                start_engine_notify(app.handle());
-            }
+            // Драйвер, прокси и сеть — в фоне: окно открывается сразу, что бы с ними ни было.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let state = handle.state::<AppState>();
+                if enable_now {
+                    let _ = handle.emit("status", start_engine_notify(&handle));
+                }
+                sync_tg(&state);
+                access::sync_route(&state);
+                access::sync_phone(&state);
+            });
             heal::spawn_healer(app.handle().clone());
             spawn_tray_watch(app.handle().clone());
+            guard::started();
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1082,8 +1218,6 @@ pub fn run() {
                 if state.settings.lk().minimize_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
-                } else {
-                    stop_engine(&state);
                 }
             }
         })
@@ -1095,6 +1229,12 @@ pub fn run() {
             set_enabled,
             preview_plan,
             check_conflicts,
+            stop_rivals,
+            set_scale,
+            access::route_info,
+            access::route_find,
+            access::route_test,
+            access::phone_info,
             tunnel_interfaces,
             diagnose,
             heal::autotune_start,
@@ -1119,6 +1259,13 @@ pub fn run() {
             dev_log,
             dev_check
         ])
-        .run(tauri::generate_context!())
-        .expect("не удалось запустить Proryv");
+        .build(tauri::generate_context!());
+    match app {
+        Ok(app) => app.run(|app, event| {
+            if let RunEvent::Exit = event {
+                shutdown(app);
+            }
+        }),
+        Err(e) => guard::startup_failed(&e.to_string()),
+    }
 }

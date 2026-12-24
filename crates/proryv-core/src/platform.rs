@@ -8,6 +8,8 @@ use thiserror::Error;
 #[cfg(windows)]
 pub mod netinfo;
 #[cfg(windows)]
+pub mod procs;
+#[cfg(windows)]
 pub mod windivert;
 
 #[derive(Debug, Error)]
@@ -171,7 +173,7 @@ pub const CONFLICT_SERVICES: &[(&str, &str)] = &[
 ];
 
 /// Программа из списка — сама обход DPI (а не VPN): вместе с Proryv она портит те же пакеты.
-pub fn is_rival_bypass(name: &str) -> bool {
+pub fn is_rival(name: &str) -> bool {
     !name.contains("VPN")
 }
 

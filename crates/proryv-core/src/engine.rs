@@ -146,6 +146,9 @@ impl RunConfig {
                 .iter()
                 .find(|(pid, _)| *pid == p.id)
                 .map(|(_, sid)| sid.clone())
+                // Стратегии может уже не быть (импорт чужих настроек, старая «живая») — берём обычную,
+                // иначе пресет молча остался бы без обхода.
+                .filter(|sid| strategies.iter().any(|x| x.id == *sid))
                 .unwrap_or_else(|| p.strategies[0].clone());
             let Some(strategy) = strategies.iter().find(|x| x.id == sid).cloned() else { continue };
             let mut domains: Vec<String> = p.domains.iter().map(|d| norm_domain(d)).collect();

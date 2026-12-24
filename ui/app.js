@@ -9,7 +9,7 @@ const TAURI = window.__TAURI__;
 const mockBackend = (() => {
   const M = window.MOCK_DATA;
   const KEY = 'proryv-mock-settings';
-  let enabled = false, started = 0;
+  let enabled = false, started = 0, rivalsStopped = false;
   // ?shot=1&lang=en — чистые настройки для скриншотов и видео, без мастера.
   const shot = new URLSearchParams(location.search);
   const load = () => {
@@ -77,11 +77,19 @@ const mockBackend = (() => {
     get_status: status,
     set_enabled: ({ enabled: e }) => { enabled = e; started = Date.now(); return status(); },
     preview_plan: ({ host, strategyId }) => plan(host, M.strategies.find((s) => s.id === strategyId)),
-    check_conflicts: () => [{ process: 'winws.exe', name: 'zapret (пример в браузере)' }],
+    check_conflicts: () => (rivalsStopped || shot.has('shot') ? [] : [{ process: 'winws.exe', name: 'zapret (пример в браузере)', rival: true }, { process: 'happd.exe', name: 'Happ (VPN)', rival: false }]),
+    stop_rivals: () => { rivalsStopped = true; return null; },
+    set_scale: () => null,
+    route_info: () => { const s = { ...M.defaults, ...(load() || {}) }; return { active: s.route && !!s.route_proxy, error: s.route && !s.route_proxy ? 'Адрес прокси выглядит так: socks5://127.0.0.1:10808 или http://127.0.0.1:10809' : null }; },
+    route_find: () => ['socks5://127.0.0.1:10808'],
+    route_test: () => null,
+    phone_info: () => ({ running: !!(load() || {}).phone, error: null, url: 'http://192.168.0.10:8118', active: 0,
+      qr: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><path fill="#000" d="M1 1h3v3H1zM5 1h3v3H5zM1 5h3v3H1zM6 6h1v1H6z"/></svg>' }),
     health_check: () => new Promise((r) => setTimeout(() => r({ running: true, elevated: true, conflicts: [], yt_speed: [900000, 2400000], items: [
       { preset: 'youtube', title: 'YouTube', strategy: 'Fake TS', manual: false, opened: 4, total: 4, failed: [], slow: true, verdict: 'slow' },
       { preset: 'discord', title: 'Discord', strategy: 'Split', manual: false, opened: 4, total: 4, failed: [], slow: false, verdict: 'ok' },
-      { preset: 'general', title: 'Прочие заблокированные сайты', strategy: 'Disorder', manual: true, opened: 2, total: 3, failed: [['archive.org', 28]], slow: false, verdict: 'partial' },
+      { preset: 'general', title: 'Прочие заблокированные сайты', strategy: 'Disorder', manual: true, opened: 2, total: 3, failed: [['archive.org', 28, 'dpi']], slow: false, verdict: 'partial' },
+      { preset: 'social', title: 'Соцсети', strategy: 'Fake TS', manual: false, opened: 0, total: 2, failed: [['www.instagram.com', 28, 'ip'], ['www.facebook.com', 7, 'ip']], slow: false, verdict: 'fail' },
     ] }), 600)),
     diag_report: () => ['Proryv ' + M.version + ' · Microsoft Windows [Version 10.0.26200]', 'Провайдер: Example Telecom (AS64512)', 'Обход: Running', '[youtube] Fake TS + Overlap (ALT11) · открылось 4/4'].join('\n'),
     default_settings: () => ({ ...M.defaults }),
@@ -112,7 +120,7 @@ const mockBackend = (() => {
       { at: Math.floor(Date.now() / 1000) - 600, preset: 'youtube', reason: 'slow', result: 'fixed', from: 'alt11', to: 'fake_multidisorder' },
       { at: Math.floor(Date.now() / 1000) - 3000, preset: 'discord', reason: 'watch', result: 'false_alarm', from: 'alt11', to: null },
     ],
-    preset_health: () => ({ youtube: { ok: 4, of: 4, speed: 180000, ref_speed: 2400000, slow: true, at: 0 } }),
+    preset_health: () => ({ youtube: { ok: 4, of: 4, blocked: [], speed: 180000, ref_speed: 2400000, slow: true, at: 0 } }),
     speed_test: () => ({ youtube: 3100000, reference: 4200000, slow: false, soundcloud_ok: 4, soundcloud_of: 4, soundcloud_ms: 640 }),
     install_update: () => { throw 'в браузере обновление недоступно'; },
     tg_test: () => [[2, { Ok: 340 }], [4, { Ok: 370 }], [1, { Err: 'заблокирован по IP' }]],
@@ -180,6 +188,7 @@ function applyLook() {
     if (!TAURI) document.body.classList.add('sim-backdrop');
   }
   if (TAURI) TAURI.core.invoke('set_backdrop', { backdrop: s.backdrop }).catch(() => {});
+  call('set_scale', { scale: s.ui_scale || 100 }).catch(() => {});
   $$('[data-accent-picker] button').forEach((b) => b.classList.toggle('sel', b.dataset.color === s.accent));
 }
 
@@ -193,6 +202,8 @@ function syncControls() {
   $$('[data-setting-list]').forEach((el) => (el.value = (s[el.dataset.settingList] || []).join('\n')));
   applyLook();
   applyDevMode();
+  renderAccess();
+  renderSiteStrats();
 }
 /* Настройки сохраняются сами через мгновение после изменения — без кнопки «Сохранить». */
 let saveTimer;
@@ -218,7 +229,7 @@ function setSetting(key, value) {
 function bindSettings() {
   document.addEventListener('change', (e) => {
     const el = e.target;
-    if (el.dataset.setting) setSetting(el.dataset.setting, el.type === 'checkbox' ? el.checked : el.type === 'range' ? +el.value : el.value);
+    if (el.dataset.setting) setSetting(el.dataset.setting, el.type === 'checkbox' ? el.checked : el.type === 'range' || 'num' in el.dataset ? +el.value : el.value);
   });
   document.addEventListener('input', (e) => {
     const el = e.target;
@@ -267,8 +278,9 @@ function renderHero() {
     .filter((p) => state.settings.enabled_presets.includes(p.id))
     .map((p) => {
       const h = on && state.health[p.id];
-      const cls = h && h.ok < h.of ? ' down' : h && h.slow ? ' slow' : '';
-      const note = cls === ' down' ? '<em>не открывается</em>' : cls === ' slow' ? '<em>медленно</em>' : '';
+      const byIp = h && h.blocked && h.blocked.length, opened = h && h.ok + (byIp || 0) >= h.of;
+      const cls = h && !opened ? ' down' : h && h.slow ? ' slow' : byIp && !h.ok ? ' slow' : '';
+      const note = cls === ' slow' && !h.slow ? '<em>закрыто по IP</em>' : cls === ' down' ? '<em>не открывается</em>' : cls === ' slow' ? '<em>медленно</em>' : '';
       return `<span class="chip${cls}">${icon(p.icon)}${esc(p.name)}${note}</span>`;
     }).join('');
   const pill = $('#tb-status');
@@ -280,6 +292,9 @@ function renderHero() {
     $('#st-conn').textContent = st.stats.connections;
     $('#st-desync').textContent = st.stats.desynced;
     $('#st-fakes').textContent = st.stats.fakes_sent;
+    const live = $('#live-stats'), s = st.stats;
+    live.classList.toggle('hidden', !on || !state.settings.live);
+    live.textContent = `Выучил сайтов: ${s.learned || 0} · спасено соединений: ${s.rescued || 0} · отбито поддельных обрывов: ${s.fake_resets || 0}`;
   }
 }
 async function togglePower() {
@@ -289,12 +304,71 @@ async function togglePower() {
   if (!on && !state.settings.enabled_presets.length) { toast('Выберите хотя бы один пресет'); showPage('presets'); return; }
   // Движок берёт сохранённые настройки — сохраняем перед включением.
   if (!on && JSON.stringify(state.settings) !== JSON.stringify(state.saved)) await save();
+  if (!on && !(await clearRivals(true))) return;
   state.busy = true; renderHero();
   try {
     state.status = await call('set_enabled', { enabled: !on });
   } catch (e) { toast('Ошибка: ' + e); }
   state.busy = false; renderHero();
+  if (!on && state.status.state === 'running') firstCheck();
 }
+
+/* ---------- Другой обход рядом ---------- */
+/** Вопрос с несколькими кнопками. Возвращает id нажатой кнопки или null. */
+function ask({ title, sub, buttons }) {
+  $('#ask-title').textContent = title;
+  $('#ask-sub').textContent = sub;
+  $('#ask-actions').innerHTML = buttons.map((b) => `<button class="btn ${b.accent ? 'accent' : ''}" data-id="${b.id}">${esc(b.label)}</button>`).join('');
+  $('#ask').classList.remove('hidden');
+  return new Promise((done) => {
+    const close = (id) => { $('#ask').classList.add('hidden'); document.removeEventListener('keydown', key); done(id); };
+    const key = (e) => { if (e.key === 'Escape') close(null); };
+    document.addEventListener('keydown', key);
+    $('#ask-actions').onclick = (e) => { const b = e.target.closest('[data-id]'); if (b) close(b.dataset.id); };
+    $('#ask-actions .accent').focus();
+  });
+}
+async function findRivals() {
+  try { return (await call('check_conflicts')).filter((c) => c.rival); } catch { return []; }
+}
+/** Нет ли рядом zapret и подобных. true — можно продолжать. */
+async function clearRivals(canIgnore) {
+  if (canIgnore && state.settings.ignore_conflicts) return true;
+  const list = await findRivals();
+  if (!list.length) return true;
+  const names = [...new Set(list.map((c) => c.name))].join(', ');
+  const pick = await ask({
+    title: 'Рядом работает другой обход',
+    sub: `Сейчас запущено: ${names}. Вместе с Proryv сайты перестают открываться. Proryv может остановить эту программу, а её службу — убрать из автозапуска. Файлы останутся на месте.`,
+    buttons: [{ id: 'cancel', label: 'Отмена' }, ...(canIgnore ? [{ id: 'ignore', label: 'Всё равно включить' }] : []), { id: 'stop', label: 'Остановить', accent: true }],
+  });
+  if (pick === 'ignore') { state.settings.ignore_conflicts = true; syncControls(); await save(); return true; }
+  if (pick !== 'stop') return false;
+  toast('Останавливаем…');
+  try { await call('stop_rivals'); } catch (e) { toast(String(e)); return false; } finally { renderConflicts(); }
+  return true;
+}
+
+/* ---------- Первая проверка ---------- */
+/* Человек включил обход в первый раз — сами смотрим, всё ли открылось, и предлагаем подбор. */
+async function firstCheck() {
+  try { if (localStorage.getItem('proryv-first-check')) return; } catch { return; }
+  await new Promise((r) => setTimeout(r, 2500));
+  if (atRunning || !state.status || state.status.state !== 'running') return;
+  let h;
+  try { h = await call('health_check'); } catch { return; }
+  // Без интернета всё «не открывается» — проверим при следующем включении.
+  if (!h.items.some((i) => i.opened)) return;
+  try { localStorage.setItem('proryv-first-check', '1'); } catch {}
+  const bad = h.items.filter((i) => ['fail', 'partial', 'slow'].includes(i.verdict) && !onlyIp(i));
+  if (!bad.length) { toast('Проверили сайты: всё открывается'); return; }
+  $('#check-text').textContent = `Не всё открылось: ${bad.map((i) => i.title).join(', ')}. Подобрать стратегию под вашего провайдера?`;
+  $('#check-banner').classList.remove('hidden');
+  $('#check-hide').onclick = () => $('#check-banner').classList.add('hidden');
+  $('#check-tune').onclick = () => { $('#check-banner').classList.add('hidden'); tunePreset(bad[0].preset); };
+}
+/** Всё, что не открылось, закрыто по IP: подбор стратегии тут не поможет. */
+function onlyIp(i) { return i.failed.length > 0 && i.failed.every((f) => f[2] === 'ip'); }
 
 /* ---------- Пресеты ---------- */
 function strategyName(id) { return (state.strategies.find((s) => s.id === id) || {}).name || id; }
@@ -387,8 +461,12 @@ async function renderConflicts() {
   try { list = await call('check_conflicts'); } catch {}
   const html = list.length
     ? list.map((c) => `<div class="card row"><div><b class="conf-warn">Найдено: ${esc(c.name)}</b>
-        <small>Процесс ${esc(c.process)} тоже перехватывает трафик. Выключите его перед включением Proryv, иначе обе программы будут мешать друг другу.</small></div></div>`).join('')
+        <small>${c.rival ? `Процесс ${esc(c.process)} тоже перехватывает трафик. Вместе с Proryv сайты перестают открываться.` : 'Это VPN: Proryv обходит его стороной. Если что-то не открывается, попробуйте выключить VPN.'}</small></div>
+        ${c.rival ? '<button class="btn" data-stop-rivals>Остановить</button>' : ''}</div>`).join('')
     : `<div class="card row"><div><b class="conf-ok">Конфликтов не найдено</b><small>Другие программы обхода сейчас не запущены.</small></div></div>`;
+  const rivals = list.filter((c) => c.rival);
+  $('#rival-banner').classList.toggle('hidden', !rivals.length || state.settings.ignore_conflicts);
+  $('#rival-text').textContent = rivals.length ? `Рядом работает другой обход: ${[...new Set(rivals.map((c) => c.name))].join(', ')}. Вместе с Proryv сайты не откроются.` : '';
   $('#conflicts').innerHTML = html;
   $('#wz-conflicts').innerHTML = html;
 }
@@ -416,8 +494,9 @@ function atRow(p) {
     <span class="n">${p.ok}/${p.of} · ${(p.ms / 1000).toFixed(1)} с${p.speed != null ? `<small>${fmtSpeed(p.speed)}</small>` : ''}</span>
   </div>`;
 }
-async function startAutotune() {
+async function startAutotune(site) {
   if (atRunning) return;
+  if (!(await clearRivals(false))) return;
   const preset = $('#at-preset').value;
   atRunning = true;
   $('#at-start').disabled = true;
@@ -426,7 +505,7 @@ async function startAutotune() {
   $('#at-results').innerHTML = '';
   $('#at-summary').classList.add('hidden');
   try {
-    await call('autotune_start', { preset });
+    await call('autotune_start', { preset, site: typeof site === 'string' ? site : null });
   } catch (e) {
     atRunning = false;
     $('#at-start').disabled = false;
@@ -439,9 +518,13 @@ function onAutotuneProgress(p) {
 }
 async function refreshOverrides() {
   const boot = await call('get_bootstrap');
-  state.settings.strategy_override = boot.settings.strategy_override;
-  state.saved.strategy_override = boot.settings.strategy_override;
-  renderPresets(); markDirty();
+  // Эти списки меняет сама программа: подбор, самолечение, «Живой обход».
+  for (const k of ['strategy_override', 'site_strategy', 'live_strategies']) {
+    state.settings[k] = boot.settings[k];
+    state.saved[k] = structuredClone(boot.settings[k]);
+  }
+  state.presets = boot.presets; state.strategies = boot.strategies;
+  renderPresets(); renderStrategies(); renderSiteStrats(); markDirty();
 }
 function presetName(id) { return id === 'engine' ? 'Обход' : (state.presets.find((p) => p.id === id) || {}).name || id; }
 async function onTuneDone(ev) {
@@ -467,13 +550,20 @@ async function onAutotuneDone(res) {
   const o = res.Ok;
   if (o.best) {
     $$(`#at-results [data-sid="${o.best}"]`).forEach((r) => r.classList.add('best'));
-    box.innerHTML = `<span class="verdict ok">Готово</span><div class="grow">Лучшая стратегия: <b>${esc(o.best_name)}</b>. Она сохранена для пресета и уже применяется.</div>
+    box.innerHTML = `<span class="verdict ok">Готово</span><div class="grow"><span>${o.made ? 'Живой обход собрал новую стратегию' : 'Лучшая стратегия'}</span>: <b>${esc(o.best_name)}</b>. <span>Она сохранена и уже применяется.</span></div>
       <button class="btn" id="at-share">Поделиться результатом</button>`;
     $('#at-share').onclick = () => shareResult(o);
+  } else if (o.of === 0) {
+    box.innerHTML = `<span class="verdict ip">Закрыто по IP</span><div>Обход DPI тут не поможет: нужен запасной маршрут или VPN.</div>`;
   } else if (o.baseline_ok === o.of) {
     box.innerHTML = `<span class="verdict ok">Без блокировки</span><div>Сайты открываются и без обхода — менять ничего не нужно.</div>`;
   } else {
-    box.innerHTML = `<span class="verdict dpi">Не нашли</span><div>Ни одна стратегия не помогла. Возможно, сайт заблокирован по IP — проверьте его в «Диагностике».</div>`;
+    box.innerHTML = `<span class="verdict dpi">Не нашли</span><div>${state.settings.live ? 'Ни готовые, ни собранные стратегии не помогли. Соберите отчёт в «Диагностике» и пришлите нам.' : 'Ни одна готовая стратегия не помогла. Включите «Живой обход» ниже и запустите подбор ещё раз — он соберёт новую.'}</div>`;
+  }
+  if (o.blocked && o.blocked.length) {
+    const by = (r) => o.blocked.filter((b) => b[1] === r).map((b) => b[0]).join(', ');
+    if (by('ip')) box.insertAdjacentHTML('beforeend', `<small>${esc(`Закрыты по IP, в подборе не участвовали: ${by('ip')}`)}</small>`);
+    if (by('dns')) box.insertAdjacentHTML('beforeend', `<small>${esc(`Провайдер подменяет DNS: ${by('dns')}. Включите защищённый DNS в браузере или Windows.`)}</small>`);
   }
   if (o.direct_ip === null && TAURI) box.insertAdjacentHTML('beforeend', '<small>Не нашёлся прямой адаптер — проверка могла идти через VPN.</small>');
   // Подбор сохранил стратегию в настройках — подтягиваем их.
@@ -513,6 +603,8 @@ function shareResult(o) {
   const body = [
     `Провайдер: ${isp ? isp.name : '—'}`, `AS: ${isp ? isp.asn : '—'}`, `Пресет: ${o.preset}`, `Лучшая стратегия: ${o.best} (${o.best_name})`,
     `Без обхода открылось: ${o.baseline_ok}/${o.of}`, `Версия Proryv: ${$('#about-ver').textContent}`, '',
+    // Собранную стратегию по имени не найти — прикладываем её целиком.
+    ...(o.made ? ['Собрана «Живым обходом»:', JSON.stringify(o.made), ''] : []),
     'Все результаты:', ...(o.results || []).map((r) => `- ${r.strategy}: ${r.ok}/${r.of}, ${(r.ms / 1000).toFixed(1)} с`),
   ].join('\n');
   call('open_github', { path: `issues/new?labels=strategy&title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}` })
@@ -563,11 +655,15 @@ async function runHealth() {
     const rows = [];
     if (!h.running) rows.push(['ip', 'Обход выключен', 'Включите его большой кнопкой на главной.', 'Включить', 'power']);
     if (!h.elevated) rows.push(['ip', 'Нет прав администратора', 'Без них Proryv не может обходить блокировки.', 'Перезапустить', 'admin']);
-    if (h.conflicts.length) rows.push(['ip', 'Мешают другие программы', `Закройте: ${h.conflicts.join(', ')}. Две программы обхода сразу мешают друг другу.`]);
+    if (h.conflicts.length) rows.push(['ip', 'Мешают другие программы', `Закройте: ${h.conflicts.join(', ')}. Две программы обхода сразу мешают друг другу.`, 'Остановить', 'rivals']);
     const V = { ok: ['ok', 'Работает'], slow: ['dpi', 'Видео тормозит'], partial: ['dpi', 'Открывается частично'], fail: ['ip', 'Не открывается'] };
     for (const i of h.items) {
       if (!V[i.verdict]) continue;
       const fails = i.failed.map(([host]) => host).join(', ');
+      if (onlyIp(i)) {
+        rows.push(['ip', `${i.title}: Закрыто по IP`, `Обход DPI тут не поможет: ${fails}. Нужен запасной маршрут или VPN.`, 'Настроить', 'route']);
+        continue;
+      }
       const sub = i.verdict === 'ok' ? `Открылось ${i.opened} из ${i.total}`
         : i.verdict === 'slow' ? 'Сайт открывается, но видео грузится медленнее, чем позволяет канал.'
         : `Открылось ${i.opened} из ${i.total}${fails ? ` · не открылись: ${fails}` : ''}`;
@@ -584,6 +680,8 @@ async function runHealth() {
       const a = x.dataset.health;
       if (a === 'power') { showPage('home'); togglePower(); }
       else if (a === 'admin') $('#btn-admin').click();
+      else if (a === 'rivals') clearRivals(false).then((ok) => ok && runHealth());
+      else if (a === 'route') { showPage('general'); $('#route-body').closest('.card').scrollIntoView({ block: 'center' }); }
       else tunePreset(a.slice(5));
     }));
     $('#health-report').onclick = diagReport;
@@ -632,6 +730,47 @@ async function tgTest() {
     + (res.some(([dc, r]) => dc === 1 && r.Err) ? '<br>DC1/3/5 без VPN недоступны (блокировка по IP) — фото и видео из них могут не грузиться.' : '');
 }
 
+/* ---------- Запасной маршрут и телефон ---------- */
+async function renderAccess() {
+  const s = state.settings;
+  $('#route-body').classList.toggle('hidden', !s.route);
+  $('#phone-body').classList.toggle('hidden', !s.phone);
+  if (s.route) {
+    const r = await call('route_info').catch(() => null);
+    if (r) $('#route-status').innerHTML = r.error ? `<span style="color:var(--err)">${esc(r.error)}</span>` : r.active ? '<span style="color:var(--ok)">Включён</span>' : '';
+  }
+  if (s.phone) {
+    const p = await call('phone_info').catch(() => null);
+    if (!p) return;
+    // QR рисует сама программа, поэтому вставляем как есть.
+    $('#phone-qr').innerHTML = p.running && p.qr ? p.qr : '';
+    $('#phone-status').innerHTML = p.error ? `<span style="color:var(--err)">${esc(p.error)}</span>` : p.running ? `<span>${esc(p.url || 'Не нашли адрес этого ПК в домашней сети')}</span> · <span>соединений ${p.active}</span>` : '';
+  }
+}
+function bindAccess() {
+  $('#route-find').onclick = async (e) => {
+    e.target.disabled = true;
+    const list = await call('route_find').catch(() => []);
+    e.target.disabled = false;
+    if (!list.length) return toast('Не нашли. Запустите VPN-программу и посмотрите в ней адрес локального прокси.');
+    setSetting('route_proxy', list[0]);
+    toast(`Нашли: ${list[0]}`);
+  };
+  $('#route-test').onclick = async (e) => {
+    const out = $('#route-status');
+    out.textContent = 'Проверяем…'; e.target.disabled = true;
+    try { await call('route_test', { proxy: $('#route-proxy').value }); out.innerHTML = '<span style="color:var(--ok)">Instagram открывается через этот прокси</span>'; }
+    catch (err) { out.innerHTML = `<span style="color:var(--err)">${esc(String(err))}</span>`; }
+    e.target.disabled = false;
+  };
+}
+/** Сайты из «Своих доменов», для которых стратегия подобрана отдельно. */
+function renderSiteStrats() {
+  const list = state.settings.site_strategy || [];
+  $('#site-strats').innerHTML = list.map(([site, sid]) => `<div class="card row site-row"><div><b>${esc(site)}</b><small>${esc(strategyName(sid))}</small></div>
+    <button class="btn mini" data-site-tune="${esc(site)}">Подобрать заново</button><button class="btn mini" data-site-clear="${esc(site)}">Как у остальных</button></div>`).join('');
+}
+
 /* ---------- Импорт / экспорт ---------- */
 function openModal({ title, sub, text = '', ok, readonly = false, onOk }) {
   $('#modal-title').textContent = title;
@@ -645,7 +784,8 @@ function openModal({ title, sub, text = '', ok, readonly = false, onOk }) {
   setTimeout(() => $('#modal-text').focus(), 50);
 }
 function exportSettings() {
-  const { first_run_done, ...rest } = state.settings;
+  // Секрет Telegram и адрес своего прокси другому человеку не нужны.
+  const { first_run_done, telegram_secret, route, route_proxy, phone, ignore_conflicts, ...rest } = state.settings;
   openModal({
     title: 'Экспорт настроек', sub: 'Скопируйте текст и сохраните его или отправьте другу.',
     text: JSON.stringify(rest, null, 2), ok: 'Скопировать', readonly: true,
@@ -662,6 +802,8 @@ function importSettings() {
       let obj;
       try { obj = JSON.parse(t); } catch { toast('Это не похоже на настройки Proryv'); return false; }
       if (typeof obj !== 'object' || !obj || !Array.isArray(obj.enabled_presets)) { toast('Это не похоже на настройки Proryv'); return false; }
+      // Доступ к ПК, прокси и секреты из чужого файла не берём.
+      for (const k of ['telegram_secret', 'route', 'route_proxy', 'phone', 'ignore_conflicts']) delete obj[k];
       state.settings = { ...state.settings, ...obj, first_run_done: true };
       syncControls(); renderPresets(); renderHero(); markDirty();
       toast('Настройки импортированы');
@@ -688,7 +830,7 @@ function revealListPane(el) {
 function cleanHost(v) {
   return v.trim().toLowerCase().replace(/^[a-z]+:\/\//, '').split(/[/?#:]/)[0].replace(/^www\./, '');
 }
-async function tunePreset(preset) {
+async function tunePreset(preset, site) {
   if (preset === 'universal' && !state.settings.custom_domains.length) {
     toast('Сначала добавьте сайты в «Свои домены»');
     return;
@@ -701,7 +843,7 @@ async function tunePreset(preset) {
   showPage('autotune');
   renderAutotunePresets();
   $('#at-preset').value = preset;
-  startAutotune();
+  startAutotune(site);
 }
 async function fixSite() {
   const host = cleanHost($('#fix-host').value);
@@ -713,7 +855,7 @@ function addAndTune(host) {
   if (!state.settings.custom_domains.includes(host)) state.settings.custom_domains = [...state.settings.custom_domains, host];
   syncControls();
   toast(`${host} добавлен в «Свои домены» — подбираем обход…`);
-  tunePreset('universal');
+  tunePreset('universal', host);
 }
 
 /* ---------- Скорость и самолечение ---------- */
@@ -853,6 +995,7 @@ async function save() {
   await call('save_settings', { settings: snapshot });
   state.saved = snapshot;
   setTimeout(renderTg, 300);
+  setTimeout(renderAccess, 300);
 }
 let toastTimer;
 function toast(text) {
@@ -1204,7 +1347,14 @@ async function init() {
     syncControls(); renderPresets(); renderHero(); markDirty(0);
     toast('Настройки сброшены');
   };
-  bindLists(); bindBackground();
+  bindLists(); bindBackground(); bindAccess();
+  $('#rival-fix').onclick = () => clearRivals(true);
+  document.addEventListener('click', (e) => {
+    const d = e.target.dataset || {};
+    if ('stopRivals' in d) clearRivals(false);
+    if (d.siteTune) tunePreset('universal', d.siteTune);
+    if (d.siteClear) setSetting('site_strategy', state.settings.site_strategy.filter(([s]) => s !== d.siteClear));
+  });
   $('#fix-run').onclick = fixSite;
   $('#fix-host').addEventListener('keydown', (e) => e.key === 'Enter' && fixSite());
   $('#custom-tune').onclick = () => tunePreset('universal');
@@ -1213,7 +1363,7 @@ async function init() {
   $('#share-strats').onclick = shareStrategies;
   $('#act-import').onclick = importSettings;
   $('#act-export').onclick = exportSettings;
-  $('#at-start').onclick = startAutotune;
+  $('#at-start').onclick = () => startAutotune();
   $('#health-run').onclick = runHealth;
   $('#diag-run').onclick = runDiagnose;
   $('#diag-host').addEventListener('keydown', (e) => e.key === 'Enter' && runDiagnose());
@@ -1229,6 +1379,8 @@ async function init() {
   renderAutotunePresets(); renderTunnels(); renderTg(); renderHealLog(); refreshHealth();
   setInterval(refreshHealth, 30000);
   setInterval(() => { if ($('.page.active')?.dataset.page === 'presets') renderTg(); }, 3000);
+  setInterval(() => { if ($('.page.active')?.dataset.page === 'general') renderAccess(); }, 5000);
+  setInterval(renderConflicts, 15000);
   $('#tg-open').onclick = async () => {
     try { await call('tg_open'); toast('Открываем Telegram — подтвердите добавление прокси'); } catch (e) { toast(String(e)); }
   };
